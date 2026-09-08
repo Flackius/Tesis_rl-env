@@ -67,6 +67,10 @@ def export(model_path: Path, output_path: Path, opset: int) -> tuple[int, int]:
         dynamic_axes={"observation": {0: "batch"}, "action": {0: "batch"}},
         opset_version=opset,
         do_constant_folding=True,
+        # The TorchScript exporter is pinned deliberately: the newer
+        # torch.export path needs onnxscript, and this one already reproduces
+        # Stable-Baselines3 to ~1e-7 (checked by `verify` below).
+        dynamo=False,
     )
     return obs_size, action_size
 

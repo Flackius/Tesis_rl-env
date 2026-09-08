@@ -265,6 +265,64 @@ class TestReward:
 
         assert reward_after_ignoring(100) > reward_after_ignoring(10)
 
+    def test_a_competent_patrol_scores_about_one_per_tick(self):
+        """Pin the scale of the coverage term.
+
+        The reward terms have to stay commensurable: an earlier normalisation
+        put coverage at ~0.005 per tick against a collision penalty of 0.5, and
+        PPO correctly solved *that* reward by climbing above every rooftop —
+        where nothing can block it — and never patrolling again. If this range
+        moves, the other weights in RewardWeights need to move with it.
+        """
+        from swarm_env.baselines import get_baseline
+
+        config = SwarmConfig(map="city", n_drones=4, max_ticks=300)
+        world = SwarmWorld(config)
+        world.reset(seed=0)
+
+        policy = get_baseline("heatmap_walk")
+        policy.reset(world, seed=0)
+        indices = np.arange(4, dtype=np.int64)
+
+        total = 0.0
+        for _ in range(300):
+            rewards, _ = world.step(policy.act(world, indices))
+            total += float(rewards.sum())
+
+        per_drone_tick = total / (300 * 4)
+        assert 0.3 < per_drone_tick < 3.0
+
+    def test_patrolling_beats_hiding_above_the_rooftops(self):
+        """The degenerate collision-free strategy must not out-earn patrolling."""
+        from swarm_env.baselines import get_baseline
+
+        config = SwarmConfig(map="city", n_drones=4, max_ticks=300)
+        indices = np.arange(4, dtype=np.int64)
+
+        def patrol_reward() -> float:
+            world = SwarmWorld(config)
+            world.reset(seed=0)
+            policy = get_baseline("heatmap_walk")
+            policy.reset(world, seed=0)
+            total = 0.0
+            for _ in range(300):
+                rewards, _ = world.step(policy.act(world, indices))
+                total += float(rewards.sum())
+            return total
+
+        def ceiling_reward() -> float:
+            """Sit above every rooftop, where no move can ever be blocked."""
+            world = SwarmWorld(config)
+            world.reset(seed=0)
+            total = 0.0
+            for _ in range(300):
+                world.positions[:, 2] = world.map.ceiling
+                rewards, _ = world.step(hover(4))
+                total += float(rewards.sum())
+            return total
+
+        assert patrol_reward() > ceiling_reward()
+
     def test_altitude_energy_penalty_scales_with_height(self):
         config = SwarmConfig(
             map="clean",

@@ -139,6 +139,25 @@ aim_random_walk              30.1            31.4         200.0    100.0%     0.
 heatmap_walk                 35.5            65.7         172.0    100.0%     0.0%     120.0   1768.98
 ```
 
+## Status
+
+The pipeline is validated end to end. A 150k-step smoke run (4 minutes on CPU,
+`--map city --n-drones 4 --max-ticks 500`) already learns the cruise altitude on
+its own — no term tells it where to fly, it finds the scanning band from the
+coverage reward alone:
+
+```
+policy              mean idleness  final idleness  coverage  mean alt    reward
+random_walk                 110.1           124.9     42.4%     120.0    967.27
+aim_random_walk              33.3            34.7     99.6%     120.0   2415.29
+heatmap_walk                 43.5            71.1     99.9%     120.0   2223.52
+ppo (150k steps)             70.9            68.1     87.4%     118.1   1900.68
+```
+
+The baselines are pinned at 120 by construction; PPO's 118.1 is learned.
+Beating the classical baselines is the next milestone and needs a real training
+budget, not a smoke run.
+
 ## Maps
 
 `clean`, `big_clean`, `city`, `square_obstacle`, `maze_corridors`,
@@ -160,7 +179,7 @@ src/swarm_env/
   baselines/       classical policies ported from the Elixir algorithms
   render.py        top-down matplotlib renderer
 scripts/           train, evaluate, export to ONNX
-tests/             135 tests, including parity with the Elixir semantics
+tests/             141 tests, including parity with the Elixir semantics
 ```
 
 ## Tests

@@ -56,13 +56,18 @@ class WorldRenderer:
         ax.clear()
 
         map_params = world.map
-        idleness = world.coverage.normalized_idleness
+        # Cells under a building hold no idleness; masking them stops them from
+        # reading as freshly patrolled ground.
+        idleness = np.where(
+            world.coverage.patrollable, world.coverage.normalized_idleness, np.nan
+        )
+        colormap = self.plt.get_cmap("magma").with_extremes(bad=(0.35, 0.35, 0.35))
         # Grids are (col, row) = (x, y); imshow wants (row, col).
         ax.imshow(
             idleness.T,
             origin="lower",
             extent=(0.0, map_params.width, 0.0, map_params.height),
-            cmap="magma",
+            cmap=colormap,
             vmin=0.0,
             vmax=1.0,
             interpolation="nearest",
