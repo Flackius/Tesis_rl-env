@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# Training artifacts
+runs/
+logs/
+models/
+*.zip
+*.onnx
+*.monitor.csv
+tensorboard/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

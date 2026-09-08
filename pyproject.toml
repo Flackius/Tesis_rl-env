@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swarm-env"
+version = "0.1.0"
+description = "3D Gymnasium environment for drone swarm patrol, mirroring FLAGlab's Elixir Swarm Simulator"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "gymnasium>=1.0",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+train = ["stable-baselines3>=2.4", "torch>=2.0", "tensorboard>=2.15"]
+export = ["onnx>=1.16", "onnxruntime>=1.17"]
+render = ["matplotlib>=3.8"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
