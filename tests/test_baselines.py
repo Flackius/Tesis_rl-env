@@ -45,8 +45,13 @@ class TestEveryBaseline:
 
 class TestBehaviour:
     def test_static_never_moves(self):
-        world = run("static", ticks=50)
-        assert np.allclose(world.positions, np.asarray(world.map.spawn_point))
+        world = SwarmWorld(SwarmConfig(map="city", n_drones=4))
+        world.reset(seed=0)
+        start = world.positions.copy()
+        policy = get_baseline("static")
+        for _ in range(50):
+            world.step(policy.act(world, ALL_INDICES))
+        assert np.allclose(world.positions, start)
 
     def test_hover_climbs_to_the_best_scanning_altitude(self):
         world = run("hover", ticks=60)

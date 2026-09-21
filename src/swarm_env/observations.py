@@ -6,10 +6,13 @@ and what the environment tells it"*. The observation built here respects that
 rule. A drone sees:
 
 * its own position, velocity and camera state;
-* an egocentric window of the idleness field **as it believes it to be** —
-  its own sweeps plus whatever neighbours have shared;
+* egocentric windows of what it **believes** about the ground around it —
+  which cells the swarm has not explored yet, which cells are its own
+  territory, which belong to someone else, and how stale each cell is — built
+  from its own camera plus whatever it has heard over the radio;
 * an egocentric window of obstacle heights, i.e. the local skyline;
-* the relative positions of the nearest neighbours inside the detection radius.
+* the other drones it has news of, nearest first, from its communication table:
+  where they were last heard to be and how old that news is.
 
 Everything is packed into one flat, normalised ``float32`` vector so the policy
 stays a plain MLP that exports to ONNX in one piece for Ortex.
@@ -23,17 +26,29 @@ import numpy as np
 
 from swarm_env.world import SwarmWorld
 
+#: Values per entry of the ``neighbors`` block, in order.
+NEIGHBOR_FEATURES = (
+    "direction_x",
+    "direction_y",
+    "direction_z",
+    "distance",  # over the map diagonal
+    "radio_closeness",  # 1 on top of the drone, 0 at the edge of radio range
+    "contact",  # 1 when touching, 0 beyond three body widths
+    "staleness",  # age of the news over max_idleness
+    "present",
+)
+
 
 @dataclass(frozen=True)
 class ObservationSpec:
     """Shape parameters of the observation vector.
 
     Attributes:
-        patch_size: side of the egocentric window, in pooled blocks.
+        patch_size: side of each egocentric window, in pooled blocks.
         patch_stride: cells per pooled block. The window therefore spans
             ``patch_size * patch_stride`` cells, giving a wide field of view at
             a coarse resolution without inflating the vector.
-        n_neighbor_slots: how many neighbours are reported, nearest first.
+        n_neighbor_slots: how many other drones are reported, nearest first.
     """
 
     patch_size: int = 7
@@ -61,6 +76,14 @@ class ObservationSpec:
 class ObservationBuilder:
     """Builds the per-drone observation vector for a :class:`SwarmWorld`."""
 
+    PATCHES = (
+        "unexplored_patch",
+        "own_territory_patch",
+        "others_territory_patch",
+        "idleness_patch",
+        "skyline_patch",
+    )
+
     def __init__(self, world: SwarmWorld, spec: ObservationSpec | None = None) -> None:
         self.world = world
         self.spec = spec or ObservationSpec()
@@ -71,17 +94,14 @@ class ObservationBuilder:
         self._extent = np.where(self._extent > 0.0, self._extent, 1.0)
         self._step_scale = world.config.step_scale
         self._pad = (self.spec.patch_cells // 2) + self.spec.patch_stride
+        self._diagonal = float(np.linalg.norm(world.map.extent)) or 1.0
 
     def _build_layout(self) -> dict[str, tuple[int, int]]:
         """Map each block of the vector to ``(offset, length)``."""
-        blocks = [
-            ("position", 3),
-            ("velocity", 3),
-            ("camera", 3),
-            ("idleness_patch", self.spec.patch_len),
-            ("skyline_patch", self.spec.patch_len),
-            ("neighbors", 4 * self.spec.n_neighbor_slots),
-        ]
+        blocks = [("position", 3), ("velocity", 3), ("camera", 3)]
+        blocks += [(name, self.spec.patch_len) for name in self.PATCHES]
+        blocks.append(("neighbors", len(NEIGHBOR_FEATURES) * self.spec.n_neighbor_slots))
+
         layout: dict[str, tuple[int, int]] = {}
         offset = 0
         for name, length in blocks:
@@ -95,11 +115,17 @@ class ObservationBuilder:
         """Observation vector for one drone, as ``float32`` in ``[-1, 1]``."""
         world = self.world
         position = world.positions[drone_index]
+        mine, theirs = world.territory_fields(drone_index)
+        patrollable = world.coverage.patrollable
+        unexplored = patrollable & ~world.discovered_field(drone_index)
 
         parts = [
             self._position_block(position),
             self._velocity_block(world.velocities[drone_index]),
             self._camera_block(position),
+            self._fraction_patch(unexplored, position),
+            self._fraction_patch(mine, position),
+            self._fraction_patch(theirs, position),
             self._idleness_patch(drone_index, position),
             self._skyline_patch(position),
             self._neighbor_block(drone_index, position),
@@ -108,9 +134,7 @@ class ObservationBuilder:
 
     def build_all(self) -> np.ndarray:
         """Observations for the whole swarm, shape ``(n_drones, size)``."""
-        return np.stack(
-            [self.build(i) for i in range(self.world.n_drones)], axis=0
-        )
+        return np.stack([self.build(i) for i in range(self.world.n_drones)], axis=0)
 
     # --- Blocks -----------------------------------------------------------
 
@@ -140,18 +164,19 @@ class ObservationBuilder:
             dtype=np.float64,
         )
 
-    def _idleness_patch(self, drone_index: int, position: np.ndarray) -> np.ndarray:
-        """Egocentric view of how stale the surrounding ground is.
+    def _fraction_patch(self, mask: np.ndarray, position: np.ndarray) -> np.ndarray:
+        """Share of each pooled block where ``mask`` holds; ``0`` off the map."""
+        window = self._extract_window(mask.astype(np.float64), position, pad_value=0.0)
+        return self._pool(window, np.mean)
 
-        Cells outside the map read ``0``: there is nothing to patrol there, so
-        the policy gets no reason to drift off the map.
-        """
+    def _idleness_patch(self, drone_index: int, position: np.ndarray) -> np.ndarray:
+        """How stale the surrounding ground is believed to be."""
         field = self.world.idleness_field(drone_index)
         window = self._extract_window(field, position, pad_value=0.0)
         return self._pool(window, np.mean)
 
     def _skyline_patch(self, position: np.ndarray) -> np.ndarray:
-        """Egocentric view of the local obstacle heights, relative to the drone.
+        """Local obstacle heights, relative to the drone.
 
         Values are normalised by the ceiling and offset by the drone's own
         altitude, so a positive entry means "that block is above me". Cells
@@ -165,29 +190,43 @@ class ObservationBuilder:
         return np.clip(pooled - altitude, -1.0, 1.0)
 
     def _neighbor_block(self, drone_index: int, position: np.ndarray) -> np.ndarray:
-        """Nearest neighbours as relative offsets plus a presence flag.
+        """Other drones from the communication table, nearest first.
 
-        Slots are filled nearest-first and zero-padded, so the block has a fixed
-        width whatever the swarm size.
+        Each entry gives the direction to where the drone was last heard to be,
+        its distance at three scales (whole map, radio range, body contact) and
+        how old the news is. Unused slots are all zeros.
         """
+        width = len(NEIGHBOR_FEATURES)
         slots = self.spec.n_neighbor_slots
-        block = np.zeros(4 * slots, dtype=np.float64)
+        block = np.zeros(width * slots, dtype=np.float64)
         if slots == 0:
             return block
 
-        neighbor_ids = self.world.neighbors[drone_index]
-        if neighbor_ids.size == 0:
+        _, positions, ages = self.world.known_drones(drone_index)
+        if ages.size == 0:
             return block
 
-        radius = max(self.world.config.detection_radius, 1e-9)
-        offsets = self.world.positions[neighbor_ids] - position
+        config = self.world.config
+        offsets = positions - position
         distances = np.linalg.norm(offsets, axis=1)
-        order = np.argsort(distances)[:slots]
+        order = np.argsort(distances, kind="stable")[:slots]
 
-        for slot, idx in enumerate(order):
-            base = 4 * slot
-            block[base : base + 3] = np.clip(offsets[idx] / radius, -1.0, 1.0)
-            block[base + 3] = 1.0
+        body = 2.0 * config.drone_radius
+        comm = max(config.comm_radius, 1e-9)
+        for slot, k in enumerate(order):
+            distance = float(distances[k])
+            direction = offsets[k] / distance if distance > 1e-9 else np.zeros(3)
+            contact = (
+                np.clip(1.0 - (distance - body) / (2.0 * body), 0.0, 1.0) if body > 0 else 0.0
+            )
+            block[width * slot : width * (slot + 1)] = [
+                *direction,
+                min(distance / self._diagonal, 1.0),
+                np.clip(1.0 - distance / comm, 0.0, 1.0),
+                contact,
+                min(float(ages[k]) / config.max_idleness, 1.0),
+                1.0,
+            ]
         return block
 
     # --- Window helpers ---------------------------------------------------

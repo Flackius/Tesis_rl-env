@@ -143,3 +143,20 @@ class TestNormalisation:
         field = grid.normalized_idleness
         assert field.min() >= 0.0
         assert field.max() <= 1.0
+
+
+class TestSetMap:
+    def test_obstacle_heights_follow_the_new_roofs(self):
+        params = get_map("city")
+        grid = CoverageGrid(params, cell_size=10.0)
+        block = params.structures[0]
+        col, row = grid.position_to_cell(*block.centroid)
+
+        grid.set_map(params.with_heights([33.0] * len(params.structures)))
+        assert grid.obstacle_height[col, row] == pytest.approx(33.0)
+        assert not grid.patrollable[col, row]
+
+    def test_rejects_a_map_of_another_size(self):
+        grid = CoverageGrid(get_map("clean"))
+        with pytest.raises(ValueError):
+            grid.set_map(get_map("big_clean"))

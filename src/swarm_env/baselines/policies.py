@@ -11,7 +11,11 @@ Each policy is the 3D counterpart of one module under
 * they hold the altitude that maximises sensor coverage
   (:attr:`~swarm_env.coverage.SensorSpec.best_altitude`), which is the natural
   3D reading of a 2D algorithm: keep the camera at its best working height and
-  solve the patrol in the plane.
+  solve the patrol in the plane;
+* a move stopped by another drone is handled like a move stopped by a wall:
+  the target-seeking policies pick a new target. The Elixir algorithms never
+  needed this because their agents are points; without it, two drones heading
+  for each other would push against each other forever.
 
 Policies emit **normalised** actions in ``[-1, 1]^3``, the same interface the
 learned policy uses, so the two are directly comparable.
@@ -165,7 +169,7 @@ class AimRandomWalkPolicy(BaselinePolicy):
             delta = self._horizontal_target_delta(world, position, target)
             candidate = np.clip(position + delta, world.map.low, world.map.high)
 
-            if world.map.path_collides(position, candidate):
+            if world.map.path_collides(position, candidate) or world.drone_blocked[i]:
                 target = self._new_target(world, position)
                 delta = np.zeros(3, dtype=np.float64)
 
@@ -220,7 +224,7 @@ class HeatmapWalkPolicy(BaselinePolicy):
             delta = self._horizontal_target_delta(world, position, target)
             candidate = np.clip(position + delta, world.map.low, world.map.high)
 
-            if world.map.path_collides(position, candidate):
+            if world.map.path_collides(position, candidate) or world.drone_blocked[i]:
                 target = self._coolest_target(world, int(i), position)
                 delta = np.zeros(3, dtype=np.float64)
 

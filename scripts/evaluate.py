@@ -1,14 +1,15 @@
 """Compare a trained policy against the classical baselines on the patrol task.
 
 Runs each policy for a number of episodes on the same map, with the same seeds,
-and reports the patrol metrics that matter for the thesis:
+and reports the metrics that matter for a territorial patrol:
 
-* **mean idleness** — average ticks since each cell was last observed (lower is
-  better); the standard multi-agent patrol criterion;
-* **max idleness** — the worst-served cell (lower is better);
-* **coverage** — fraction of patrollable cells seen at least once;
-* **blocked rate** — share of ticks whose move was rejected by an obstacle;
-* **mean altitude** — how high the swarm chose to fly.
+* **explored** - share of patrollable ground the swarm has seen at least once;
+* **claimed** - share owned by some drone at the end of the episode;
+* **late intrusion** - over the last quarter of the episode, the share of what
+  drones see that belongs to another drone (low = clean sub-zones);
+* **late speed** - mean speed over the last quarter (low = the swarm settled);
+* **mean idleness** - average ticks since each cell was last observed;
+* **drone coll.** / **blocked** - share of moves stopped by a drone / building.
 
 Usage::
 
@@ -19,16 +20,22 @@ Usage::
 
 from __future__ import annotations
 
+import os
+
+# Before numpy loads: avoids an OpenMP clash with torch on Windows/Anaconda.
+# See the note at the top of swarm_env/__init__.py.
+os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
+
 import argparse
 import json
 from pathlib import Path
 
 import numpy as np
 
-from swarm_env.baselines import available_baselines, get_baseline
+from swarm_env.baselines import available_baselines
 from swarm_env.coverage import SensorSpec
 from swarm_env.maps import available_maps
-from swarm_env.observations import ObservationBuilder
+from swarm_env.rollout import make_actor
 from swarm_env.world import SwarmConfig, SwarmWorld
 
 
@@ -48,81 +55,61 @@ def build_config(args: argparse.Namespace) -> SwarmConfig:
 
 def run_episode(
     world: SwarmWorld,
-    act,
+    actor,
     seed: int,
     on_step=None,
 ) -> dict[str, float]:
     """Run one episode and return its summary metrics.
 
-    ``act`` maps the world to an ``(n_drones, 3)`` action array.
+    ``actor`` maps the world to an ``(n_drones, 3)`` action array; see
+    :mod:`swarm_env.rollout`.
     """
     world.reset(seed=seed)
+    actor.reset(seed=seed)
 
-    idleness_trace: list[float] = []
+    trace: dict[str, list[float]] = {"mean_idleness": [], "intrusion_rate": [], "mean_speed": []}
     blocked = 0
+    drone_collisions = 0
     total_reward = 0.0
 
     for _ in range(world.config.max_ticks):
-        rewards, metrics = world.step(act(world))
+        rewards, metrics = world.step(actor(world))
         total_reward += float(rewards.sum())
-        idleness_trace.append(metrics["mean_idleness"])
+        for key, series in trace.items():
+            series.append(metrics[key])
         blocked += metrics["blocked_moves"]
+        drone_collisions += metrics["drone_collisions"]
         if on_step is not None:
             on_step(world)
 
     ticks = world.config.max_ticks
+    # The last quarter of the episode is where a territorial swarm has settled.
+    late = slice(-max(1, ticks // 4), None)
     return {
-        "mean_idleness": float(np.mean(idleness_trace)),
-        "final_mean_idleness": float(idleness_trace[-1]),
-        "max_idleness": world.coverage.max_idleness_now(),
         "coverage_fraction": world.coverage.coverage_fraction(),
+        "claimed_fraction": world.metrics()["claimed_fraction"],
+        "late_intrusion": float(np.mean(trace["intrusion_rate"][late])),
+        "late_speed": float(np.mean(trace["mean_speed"][late])),
+        "mean_idleness": float(np.mean(trace["mean_idleness"])),
+        "max_idleness": world.coverage.max_idleness_now(),
+        "drone_collision_rate": drone_collisions / (ticks * world.n_drones),
         "blocked_rate": blocked / (ticks * world.n_drones),
         "mean_altitude": float(world.positions[:, 2].mean()),
         "swarm_reward": total_reward,
     }
 
 
-def baseline_actor(world: SwarmWorld, name: str, seed: int):
-    """Build an ``act`` function backed by a classical policy."""
-    policy = get_baseline(name)
-    policy.reset(world, seed=seed)
-    indices = np.arange(world.n_drones, dtype=np.int64)
-    return lambda w: policy.act(w, indices)
-
-
-def model_actor(world: SwarmWorld, model_path: Path, deterministic: bool):
-    """Build an ``act`` function backed by a trained SB3 policy."""
-    from stable_baselines3 import PPO
-
-    model = PPO.load(model_path, device="cpu")
-    builder = ObservationBuilder(world)
-
-    expected = model.observation_space.shape[0]
-    if expected != builder.size:
-        raise SystemExit(
-            f"model expects {expected} observation values but this scenario "
-            f"produces {builder.size}; re-run with the training scenario "
-            "(see config.json next to the model)"
-        )
-
-    def act(w: SwarmWorld) -> np.ndarray:
-        observations = builder.build_all()
-        actions, _ = model.predict(observations, deterministic=deterministic)
-        return np.asarray(actions, dtype=np.float64)
-
-    return act
-
-
 def format_table(results: dict[str, dict[str, float]]) -> str:
     columns = [
         ("policy", "policy", 18, "{:<18}"),
+        ("explored", "coverage_fraction", 9, "{:>9.1%}"),
+        ("claimed", "claimed_fraction", 8, "{:>8.1%}"),
+        ("late intrusion", "late_intrusion", 15, "{:>15.1%}"),
+        ("late speed", "late_speed", 11, "{:>11.2f}"),
         ("mean idleness", "mean_idleness", 14, "{:>14.1f}"),
-        ("final idleness", "final_mean_idleness", 15, "{:>15.1f}"),
-        ("max idleness", "max_idleness", 13, "{:>13.1f}"),
-        ("coverage", "coverage_fraction", 9, "{:>9.1%}"),
+        ("drone coll.", "drone_collision_rate", 12, "{:>12.2%}"),
         ("blocked", "blocked_rate", 8, "{:>8.1%}"),
-        ("mean alt", "mean_altitude", 9, "{:>9.1f}"),
-        ("reward", "swarm_reward", 9, "{:>9.2f}"),
+        ("reward", "swarm_reward", 10, "{:>10.1f}"),
     ]
     header = " ".join(f"{title:<{width}}" if key == "policy" else f"{title:>{width}}"
                       for title, key, width, _ in columns)
@@ -172,17 +159,19 @@ def main() -> None:
         for episode in range(args.episodes):
             seed = args.seed + episode
             world = SwarmWorld(config)
-            act = (
-                model_actor(world, args.model, not args.stochastic)
-                if name == "ppo"
-                else baseline_actor(world, name, seed)
+            actor = make_actor(
+                world,
+                name,
+                model_path=args.model,
+                seed=seed,
+                deterministic=not args.stochastic,
             )
 
             on_step = None
             if args.render is not None and episode == 0:
                 on_step = make_frame_writer(world, args.render / name, args.render_every)
 
-            episode_metrics.append(run_episode(world, act, seed, on_step))
+            episode_metrics.append(run_episode(world, actor, seed, on_step))
 
         results[name] = {
             key: float(np.mean([m[key] for m in episode_metrics]))

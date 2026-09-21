@@ -144,3 +144,37 @@ class TestStepToward:
         result = geometry.step_toward((4, 4, 4), (4, 4, 4), step_size=3.0)
         assert result.tolist() == pytest.approx([4.0, 4.0, 4.0])
         assert not math.isnan(result[0])
+
+
+class TestSweptMinDistances:
+    def test_a_head_on_swap_is_caught_mid_tick(self):
+        import numpy as np
+
+        start = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]])
+        end = np.array([[10.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        # Both end points are 10 apart; halfway through they coincide.
+        assert geometry.swept_min_distances(start, end)[0, 1] == pytest.approx(0.0)
+
+    def test_parallel_moves_keep_their_distance(self):
+        import numpy as np
+
+        start = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]])
+        end = start + [0.0, 5.0, 0.0]
+        assert geometry.swept_min_distances(start, end)[0, 1] == pytest.approx(10.0)
+
+    def test_diverging_moves_are_closest_at_the_start(self):
+        import numpy as np
+
+        start = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]])
+        end = np.array([[-5.0, 0.0, 0.0], [15.0, 0.0, 0.0]])
+        assert geometry.swept_min_distances(start, end)[0, 1] == pytest.approx(10.0)
+
+    def test_matrix_is_symmetric_with_an_infinite_diagonal(self):
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        start = rng.uniform(0, 100, size=(5, 3))
+        end = start + rng.uniform(-5, 5, size=(5, 3))
+        distances = geometry.swept_min_distances(start, end)
+        assert np.allclose(distances, distances.T)
+        assert np.all(np.isinf(np.diag(distances)))

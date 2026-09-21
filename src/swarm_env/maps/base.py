@@ -14,7 +14,7 @@ extended with altitude:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Sequence
 
 import numpy as np
@@ -168,6 +168,18 @@ class MapParams:
                 return candidate
 
         return self.clamp_position(fallback)
+
+    def with_heights(self, heights: Sequence[float]) -> "MapParams":
+        """Same map with new roof heights, one per structure, in order."""
+        if len(heights) != len(self.structures):
+            raise ValueError(
+                f"expected {len(self.structures)} heights, got {len(heights)}"
+            )
+        structures = tuple(
+            replace(structure, height=float(height))
+            for structure, height in zip(self.structures, heights)
+        )
+        return replace(self, structures=structures)
 
     # --- Introspection ----------------------------------------------------
 

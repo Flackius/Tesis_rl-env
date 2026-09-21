@@ -17,6 +17,12 @@ Usage::
 
 from __future__ import annotations
 
+import os
+
+# Before numpy loads: avoids an OpenMP clash with torch on Windows/Anaconda.
+# See the note at the top of swarm_env/__init__.py.
+os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
+
 import argparse
 import json
 from pathlib import Path

@@ -65,16 +65,52 @@ With `height = ∞` for every structure this reduces exactly to
 `Geometry.path_collides?/3`, which is the property
 `test_infinite_wall_reproduces_the_2d_rule` checks.
 
-Roof heights are the only free parameters the port introduces. They are module
-constants in `maps/impl.py`:
+Roof heights are the only free parameters of the maps themselves. By default
+every finite roof is **redrawn uniformly in `building_height_range` (30–180) on
+each reset**, from the world's seeded RNG, so episodes are reproducible but a
+policy cannot memorise one skyline. The range straddles the top of the scanning
+band (120) on purpose: some roofs can be overflown while scanning, others force
+a choice between going around and climbing out of the band. Infinite walls
+(`indoor_rooms`) stay infinite.
 
-| Map | Roofs | Rationale |
+With `random_building_heights=False` the nominal heights in `maps/impl.py`
+apply:
+
+| Map | Nominal roofs | Rationale |
 |---|---|---|
 | `city` | 90 | low blocks, cheap to overfly |
 | `square_obstacle` | 120 | one obstacle at the edge of the scanning band |
 | `maze_corridors` | 200 | tall enough that going around usually wins |
 | `scattered_islands` | 40–260 | varied, so altitude choice differs per obstacle |
 | `indoor_rooms` | ∞ | indoors there is nothing to fly over |
+
+Random roofs weaken the character of `maze_corridors`: with most blocks below
+180, many corridors can be cut across from above. Narrowing
+`building_height_range` per experiment restores it.
+
+### Drones are spheres
+
+Elixir agents are points and may overlap. Here every drone is a sphere of
+radius `drone_radius` (5), and two drones may never come closer than two radii.
+The check covers the **whole motion of the tick**, not only its end point
+(`geometry.swept_min_distances`: closest approach of two straight-line moves),
+so two fast drones cannot pass through each other between ticks.
+
+Resolution is simultaneous and order-independent: every moving drone whose path
+conflicts with another drone's path is stopped, and the check repeats until no
+conflict is left. Stopping a drone cannot create a new overlap because every
+position at the start of a tick is already clear, so the loop always ends — at
+worst with the whole swarm in place. A stopped drone gets the
+`drone_collision` penalty; a drone that was not moving is never blamed.
+
+Walls still collide with the drone's **centre**, exactly as in Elixir; inflating
+every polygon by the radius is a possible refinement, not done yet.
+
+Spheres make the Elixir spawn — every agent on one point — impossible, so the
+swarm spawns on the nearest open slots of a square lattice around the spawn
+point (spacing three radii, first slot on the spawn point itself). A useful side
+effect: drones no longer start with identical observations, which previously let
+a deterministic shared policy keep two drones stacked forever.
 
 ### Sensing makes altitude matter
 
@@ -128,84 +164,136 @@ model of the simulator has no attitude to speak of.
 
 ### Reward
 
-Per drone, per tick:
+The task is a **territorial patrol**: explore the map, then split it into
+sub-zones and have each drone keep to its own. Per drone, per tick:
 
 ```
-gain      = Σ_{cells seen} idleness_before(cell) / n_refreshers(cell)
-reward    = w_coverage · gain / cells_per_scan
-          − w_collision · blocked
-          − w_step
-          − w_altitude_energy · z / ceiling
-          − w_global_idleness · mean_normalised_idleness
+exploration = Σ_{cells nobody had seen, seen now} 1 / n_discoverers(cell)   / frontier_cells
+territory   = |cells seen now that the drone owned|                        / cells_per_scan
+intrusion   = |cells seen now that another drone owned|                    / cells_per_scan
+
+reward =   w_exploration · exploration          (1.0)
+         + w_territory   · territory            (0.5)
+         − w_intrusion   · intrusion            (0.5)
+         − w_drone_collision · stopped_by_drone (1.0)
+         − w_collision       · stopped_by_wall  (0.5)
+         − w_territory_idleness · own_staleness (0.0)
+         + w_coverage · previous_patrol_gain    (0.0)
+         − w_step − w_altitude_energy · z/ceiling − w_global_idleness · mean_idleness
 ```
+
+**Ownership.** Each drone has a familiarity with every cell: `+1` whenever it
+sees the cell, times `familiarity_decay` (0.995, half-life ~140 ticks) every
+tick. A cell belongs to the drone with the highest familiarity, if that reaches
+`claim_threshold` (0.5). A drone therefore owns what it has been watching
+lately, and loses what it stops watching. Scores use ownership *before* the
+tick's sightings, so newly discovered cells pay exploration, not territory.
 
 Design points:
 
-* **Idleness-weighted, not novelty-weighted.** Paying by idleness rather than by
-  "first visit" makes the task a patrol (keep coming back) rather than a sweep
-  (cover once and stop). It is the standard criterion in the multi-agent patrol
-  literature.
-* **Credit is split between drones that see the same cell in the same tick.**
-  Stacking the swarm on one spot then pays no more than a single drone would,
-  which prices out clustering without any explicit separation term.
-* **Normalised by `cells_per_scan`** — the gain reads as "staleness cleared, in
-  ticks, per unit of full sweep", independent of map size, cell size and sensor
-  settings. In steady state consecutive sweeps overlap heavily, so only the
-  leading crescent is stale and the term lands near **1 per tick** for a
-  competent patrol (measured: 1.10 for `heatmap_walk`, 1.21 for
-  `aim_random_walk`, 0.42 for `random_walk` on `city`).
+* **Two phases from one reward.** At the start almost everything is unexplored
+  and exploration dominates. Once the map is known that term is zero, and what
+  is left pays for watching one's own ground and penalises watching anyone
+  else's — so drones stop roaming and settle, each in a zone of its own. No
+  phase switch is programmed; the transition happens when the map runs out.
+* **"Visit what is visited" needs exclusivity.** Rewarding revisits alone would
+  pile the whole swarm onto the most visited spot. The intrusion penalty is what
+  makes it "revisit *your* ground", and it is the term that produces the
+  partition.
+* **Normalisation.** `frontier_cells` is the number of unseen cells a drone
+  uncovers per tick at full speed (the leading edge of its footprint), and
+  `cells_per_scan` the cells in a full footprint, so each sensing term reads 1
+  for a tick done as well as possible. The terms have to stay commensurable: an
+  earlier version of the previous reward put its main term at ~0.005 per tick
+  against a collision penalty of 0.5, and PPO solved it by climbing above every
+  rooftop — where nothing can block a move — and never patrolling again.
+* **No shortcut in doing nothing.** Hiding above the scanning band earns exactly
+  zero, and hovering together at the spawn point is strongly negative because
+  the drones watch each other's ground. Scripted strategies on `city` (4 drones,
+  1000 ticks, 3 seeds) order as intended, per drone:
 
-  This scale is load-bearing, and getting it wrong is instructive: an earlier
-  version also divided by `max_idleness`, putting coverage at ~0.005 per tick
-  against a collision penalty of 0.5. PPO duly found the optimum of that reward
-  — climb above every rooftop, where no collision is possible, and stop
-  patrolling altogether (mean altitude pinned at the ceiling, idleness
-  saturated). Reward terms have to be commensurable, not merely correctly
-  signed.
-* Only `coverage` and `collision` are on by default. `step`,
-  `altitude_energy` and `global_idleness` exist for ablations —
-  `global_idleness` in particular turns the reward from individual into
-  partly shared, which is a natural experiment to report.
+  | strategy | total | 2nd half | late intrusion |
+  |---|---|---|---|
+  | hover together from the start | −169 | −88 | 71% |
+  | explore, then hover (at 97% explored) | **135** | **92** | 24% |
+  | roam forever (`aim_random_walk`) | 36 | −4 | 60% |
+
+  `tests/test_world.py::test_explore_then_settle_is_what_pays` pins this order.
+* **Static or sweeping.** With the defaults a settled drone gains nothing by
+  moving inside its zone, so it may stay nearly still. `territory_idleness`
+  penalises letting one's own cells go stale (1 for a drone that owns nothing),
+  which turns settling into sweeping one's sub-zone.
+* The previous whole-map reward (`coverage`: refreshing stale ground anywhere,
+  split between drones that see it together) is still available at weight 0,
+  for comparison.
 
 ### Observation
 
-One flat, normalised `float32` vector (123 values by default), all of it local:
+One flat, normalised `float32` vector (286 values by default), all of it local:
 
 | block | size | why |
 |---|---|---|
 | `position` | 3 | the drone knows where it is (GPS); also encodes map bounds |
-| `velocity` | 3 | last realised displacement — reveals a blocked move |
+| `velocity` | 3 | last realised displacement — reveals a stopped move |
 | `camera` | 3 | sweep width, in-band flag, signed distance to `best_altitude` |
-| `idleness_patch` | 49 | what the drone *believes* is stale nearby |
+| `unexplored_patch` | 49 | where the exploration reward is still to be earned |
+| `own_territory_patch` | 49 | the ground the territory reward pays for |
+| `others_territory_patch` | 49 | the ground the intrusion penalty charges for |
+| `idleness_patch` | 49 | how stale nearby ground is believed to be |
 | `skyline_patch` | 49 | local obstacle heights, relative to own altitude |
-| `neighbors` | 16 | four nearest neighbours, relative positions + presence |
+| `neighbors` | 32 | four nearest drones from the radio table, 8 values each |
 
-Patches are egocentric and mean/max-pooled by `patch_stride`, so a 7×7 window
-covers 14×14 cells (280×280 map units) without inflating the vector. Cells
-outside the map read `0` idleness and `1` height, i.e. "nothing to patrol, and a
-wall" — the boundary is learnable from the observation alone.
+Each patch mirrors one reward term, so every term the policy is paid for is
+visible in what it observes. Neighbour entries carry the direction to the
+drone's last known position, its distance on three scales (map diagonal, radio
+range, and body contact — 1 when the spheres touch, 0 beyond three body widths,
+which is the scale collisions are decided at), the age of the news, and a
+presence flag.
+
+Patches are egocentric and pooled by `patch_stride`, so a 7×7 window covers
+14×14 cells (280×280 map units) without inflating the vector. Cells outside the
+map read as "nothing to explore, nobody's, and a wall", so the boundary is
+learnable from the observation alone.
 
 A flat `Box` is used rather than a `Dict` so the policy is a plain MLP that
 exports to ONNX as a single graph.
 
 ### Beliefs and communication
 
-The world holds the true idleness field (used for reward and metrics) and, per
-drone, a `belief` field used **only** for observations. Beliefs age every tick,
-reset where the drone looks, and merge with neighbours' beliefs by taking the
-fresher (lower) value — the analogue of `KnowledgeStore.merge/2`. Merging works
-from a snapshot, so information travels one hop per tick and a drone cannot
-relay what it just received.
+The world holds the ground truth (idleness, who saw what, every drone's
+familiarity), used for the reward and the metrics. Observations only read what
+each drone knows:
 
-`local_belief=False` swaps the belief for the global truth: an ablation that
-measures how much the locality constraint costs.
+* its own sightings, aged every tick — idleness and explored ground;
+* a **radio table** with one row per drone: last known position, a copy of that
+  drone's familiarity map, and the age of the news.
+
+Every tick each drone refreshes its own row and every other row ages by one;
+copies of other drones' familiarity decay exactly like the real thing. Drones
+within `comm_radius` then swap tables and keep, for each row, whichever report
+is fresher — position and territory travel together as one status message —
+and merge idleness (fresher value wins) and explored ground (union). This is the
+`CommunicationRelay` + `KnowledgeStore` pair of the Elixir simulator, extended
+from "neighbours only" to multi-hop gossip. Merging reads a snapshot, so news
+moves one hop per tick: a drone two hops away is heard of one tick late, and the
+age field says so.
+
+The default `comm_radius` is 150, where Elixir uses 50: with 50, news barely
+crosses a map before going stale. `comm_radius=50` restores the Elixir value.
+`communication=False` turns every exchange off, and `local_belief=False` swaps
+all beliefs for the ground truth — two ablations that measure what the radio
+and the locality constraint are worth.
 
 ## 4. Deliberate divergences
 
 | Divergence | Why |
 |---|---|
 | Synchronous tick instead of independent 30 ms timers | reproducibility; RL needs a deterministic `(state, action) → state` map. The Elixir version's message ordering is already made deterministic per agent by its `pending_received` buffer, so this is the same intent taken further. |
-| Reward-bearing patrol task instead of `ObjectiveServer` | the objective-search task has no dense signal; patrol was the chosen thesis task. The objective can be added later as a second task mode. |
+| Territorial patrol task instead of `ObjectiveServer` | the objective-search task has no dense signal; a patrol that explores and then partitions the map was the chosen thesis task. The objective can be added later as a second task mode. |
+| Drones are spheres that collide, and spawn in a formation | requested for the thesis; overlapping point agents are unrealistic for drones. `drone_radius=0, spawn_spacing=0` restores the Elixir agents. |
+| Multi-hop gossip with `comm_radius=150` | drones must know where the rest of the swarm is to partition the map; Elixir's relay only reaches direct neighbours within 50. |
+| Random roof heights per episode | so a policy learns to read the skyline instead of memorising one. |
+| Target-seeking baselines repick their target when another drone blocks them | Elixir agents never block each other; without this, two drones heading for each other deadlock for the rest of the episode. |
 | Baselines hold `best_altitude` | a 2D algorithm lifted into 3D has no altitude policy; holding the best scanning height is the strongest fair reading, and makes the comparison about *where* they fly, not *how high*. |
 | Cells under buildings are not patrollable | there is no ground to observe there; including them would cap coverage below 100% for reasons unrelated to policy quality. |
 | Positions are floats, not integers | the Elixir agents use integer pixels; continuous control needs real-valued positions. Collision and grid rules are unchanged by this. |
@@ -221,3 +309,7 @@ measures how much the locality constraint costs.
   otherwise Elixir-side inference silently diverges.
 * Curriculum and transfer (train on `city`, evaluate on `scattered_islands`)
   are supported by the code but not yet scripted.
+* Walls collide with a drone's centre, not its sphere.
+* The territorial weights (0.5 / 0.5) and the familiarity half-life were chosen
+  by reasoning and scripted checks, not tuned; they are the natural knobs for a
+  sensitivity study.

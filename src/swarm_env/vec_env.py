@@ -103,6 +103,7 @@ class SwarmPatrolVecEnv(VecEnv):
             info = dict(metrics)
             info["drone_index"] = i
             info["blocked"] = bool(self.world.blocked[i])
+            info["drone_blocked"] = bool(self.world.drone_blocked[i])
             if truncated:
                 # SB3 bootstraps the value function from these two keys.
                 info["TimeLimit.truncated"] = True
@@ -112,6 +113,7 @@ class SwarmPatrolVecEnv(VecEnv):
                     "l": int(self.world.config.max_ticks),
                     "mean_idleness": metrics["mean_idleness"],
                     "coverage_fraction": metrics["coverage_fraction"],
+                    "claimed_fraction": metrics["claimed_fraction"],
                 }
             infos.append(info)
 

@@ -244,3 +244,33 @@ def step_toward(
     if distance <= step_size or distance < EPSILON:
         return tgt.copy()
     return pos + delta / distance * step_size
+
+
+def swept_min_distances(start: np.ndarray, end: np.ndarray) -> np.ndarray:
+    """Closest approach between every pair of points moving in straight lines.
+
+    Point ``i`` travels from ``start[i]`` to ``end[i]`` over one tick at constant
+    velocity. The result is the ``(n, n)`` matrix of the minimum distance each
+    pair reaches during that tick, with ``inf`` on the diagonal. Testing the
+    whole motion, not just the end positions, is what stops two fast drones from
+    passing through each other between ticks.
+    """
+    start = np.asarray(start, dtype=np.float64)
+    end = np.asarray(end, dtype=np.float64)
+
+    relative_start = start[:, None, :] - start[None, :, :]
+    relative_motion = (end - start)[:, None, :] - (end - start)[None, :, :]
+
+    speed_sq = np.einsum("ijk,ijk->ij", relative_motion, relative_motion)
+    approach = -np.einsum("ijk,ijk->ij", relative_start, relative_motion)
+    t = np.clip(
+        np.divide(approach, speed_sq, out=np.zeros_like(speed_sq), where=speed_sq > EPSILON),
+        0.0,
+        1.0,
+    )
+
+    closest = relative_start + t[..., None] * relative_motion
+    distances = np.linalg.norm(closest, axis=-1)
+    np.fill_diagonal(distances, np.inf)
+    return distances
+

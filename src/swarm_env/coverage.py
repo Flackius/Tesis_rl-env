@@ -104,16 +104,24 @@ class CoverageGrid:
         self.centers_x = np.minimum(cols, map_params.width)
         self.centers_y = np.minimum(rows, map_params.height)
 
+        self.idleness = np.zeros((self.n_cols, self.n_rows), dtype=np.float64)
+        self.visit_count = np.zeros((self.n_cols, self.n_rows), dtype=np.int64)
+        self.set_map(map_params)
+        self.reset()
+
+    # --- Setup ------------------------------------------------------------
+
+    def set_map(self, map_params: MapParams) -> None:
+        """Rebind to a map with the same footprint but, e.g., new roof heights."""
+        if (map_params.width, map_params.height) != (self.map.width, self.map.height):
+            raise ValueError("set_map needs a map with the same width and height")
+
+        self.map = map_params
         self.obstacle_height = self._rasterize_obstacle_heights()
         # A cell whose ground is inside a building holds nothing to patrol.
         self.patrollable = self.obstacle_height <= 0.0
         self.n_patrollable = int(self.patrollable.sum())
-
-        self.idleness = np.zeros((self.n_cols, self.n_rows), dtype=np.float64)
-        self.visit_count = np.zeros((self.n_cols, self.n_rows), dtype=np.int64)
-        self.reset()
-
-    # --- Setup ------------------------------------------------------------
+        self.idleness[~self.patrollable] = 0.0
 
     def _rasterize_obstacle_heights(self) -> np.ndarray:
         """Tallest structure roof over each cell centre."""

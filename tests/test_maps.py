@@ -124,3 +124,18 @@ class TestMapParams:
         cx, cy = block.centroid
         assert params.ground_obstacle_height(cx, cy) == pytest.approx(block.height)
         assert params.ground_obstacle_height(250.0, 250.0) == 0.0
+
+
+class TestWithHeights:
+    def test_returns_a_copy_with_new_roofs(self):
+        params = get_map("city")
+        heights = [float(10 * (i + 1)) for i in range(len(params.structures))]
+        tall = params.with_heights(heights)
+
+        assert [s.height for s in tall.structures] == heights
+        assert [s.points for s in tall.structures] == [s.points for s in params.structures]
+        assert params.structures[0].height != tall.structures[0].height  # original untouched
+
+    def test_needs_one_height_per_structure(self):
+        with pytest.raises(ValueError):
+            get_map("city").with_heights([10.0])

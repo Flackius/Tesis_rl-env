@@ -1,9 +1,11 @@
 # swarm-env — 3D drone swarm patrol for RL
 
 A Gymnasium environment that replicates the semantics of [FLAGlab's Elixir Swarm
-Simulator](https://github.com/FLAGlab/Elixir-Swarm-Simulator) in 3D — point
-agents, parameterizable maps, local-information-only algorithms — and turns it
-into a **patrol task** trainable with PPO (Stable-Baselines3).
+Simulator](https://github.com/FLAGlab/Elixir-Swarm-Simulator) in 3D —
+parameterizable maps, local-information-only algorithms, range-limited
+communication — and turns it into a **territorial patrol task** trainable with
+PPO (Stable-Baselines3): the swarm explores the whole map, then splits it into
+sub-zones and each drone keeps to its own.
 
 Undergraduate thesis project. The trained policy is exported to ONNX and run
 back inside the Elixir simulator through Ortex; training never happens in Elixir.
@@ -12,18 +14,22 @@ back inside the Elixir simulator through Ortex; training never happens in Elixir
 
 | | Elixir simulator | This environment |
 |---|---|---|
-| Agent | `PointAgent`, position `%{x, y}` | point drone, position `(x, y, z)` |
-| Map | `width × height`, polygon structures | `width × height × ceiling`, polygons **extruded to a roof height** |
+| Agent | `PointAgent`, a point `%{x, y}` | a **sphere** of radius 5 at `(x, y, z)` |
+| Map | `width × height`, polygon structures | `width × height × ceiling`, polygons **extruded to a roof height**, drawn at random each episode |
 | Movement | algorithm returns the next position | continuous velocity command in `[-1, 1]³` |
-| Collision | move rejected, drone stays put | same rule, now clipped to the part of the path flown below the roof |
-| Sensing | `ProximityDetector`, radius 50 | same radius, measured in 3D |
-| Comms | `CommunicationRelay` + `KnowledgeStore` | neighbours merge idleness beliefs, fresher value wins |
+| Collision with walls | move rejected, drone stays put | same rule, clipped to the part of the path flown below the roof |
+| Collision between drones | none (points overlap) | move rejected if two spheres would touch at any moment of the tick |
+| Spawn | every agent on one point | tight formation around the spawn point |
+| Comms | `CommunicationRelay` within radius 50 + `KnowledgeStore` | gossip within `comm_radius` (150): tables of last known position and territory of every drone, relayed hop by hop, fresher entry wins |
 | Scheduling | independent 30 ms timers per process | one synchronous tick (needed for reproducible RL) |
-| Task | find the objective | patrol: keep ground idleness low |
+| Task | find the objective | explore, then patrol an own sub-zone |
 
 Map footprints, spawn points and polygons are copied verbatim from
 `lib/simulator/maps/impl/*.ex`; `tests/test_maps.py` asserts the parity, so a
-drift from the simulator fails the suite.
+drift from the simulator fails the suite. Every extension above has a switch
+back to the Elixir behaviour: `drone_radius=0, spawn_spacing=0` gives
+overlapping point agents on one spawn point, `comm_radius=50` the Elixir radio,
+`random_building_heights=False` the fixed per-map roofs.
 
 ### Why altitude matters
 
@@ -74,11 +80,36 @@ drone's observation to one drone's action, which is what Ortex needs.
 ```bash
 python scripts/train_ppo.py --map city --n-drones 4 --timesteps 500000
 python scripts/evaluate.py  --map city --n-drones 4 --model runs/.../model.zip
+python scripts/watch.py     --model runs/.../model.zip
 python scripts/export_onnx.py --model runs/.../model.zip
 ```
 
 `evaluate.py` compares the policy against the baselines on the same seeds and
 prints the patrol metrics; `--render out/frames` writes PNG frames of the run.
+
+### Watching the swarm
+
+`watch.py` opens a live window with three linked views of the same tick:
+
+* **top-down** — idleness heat map (dark = just patrolled, bright = stale),
+  building footprints, each drone's camera footprint, communication links;
+* **3D** — buildings at their real roof heights, drones at their real altitude
+  with a drop line to the ground, and the top of the scanning band dashed in
+  green; drag with the mouse to rotate;
+* **metrics** — mean idleness and coverage over the episode.
+
+```bash
+python scripts/watch.py                                             # heatmap_walk on city
+python scripts/watch.py --policy aim_random_walk --map scattered_islands --n-drones 6
+python scripts/watch.py --model runs/<run>/model.zip                # a trained policy
+python scripts/watch.py --model runs/<run>/model.zip --map maze_corridors   # transfer
+python scripts/watch.py --model runs/<run>/model.zip --save ppo.gif # record one episode
+```
+
+Keys: `space` pause, `up`/`down` speed, `n` next episode. With `--model` the
+scenario saved next to the model is reused unless overridden. `--layout top`
+drops the 3D and metrics panels and draws much faster. Each finished episode
+prints a one-line summary to the terminal.
 
 ## Spaces
 
@@ -86,39 +117,76 @@ prints the patrol metrics; `--render out/frames` writes PNG frames of the run.
 `(max_step, max_step, max_vertical_step)`; the default `max_step` of 5 matches
 the Elixir algorithms' step size.
 
-**Observation** — one flat `Box(-1, 1, (123,))` vector, all local:
+**Observation** — one flat `Box(-1, 1, (286,))` vector. Everything in it is
+something the drone saw itself or heard over the radio:
 
 | block | size | meaning |
 |---|---|---|
 | `position` | 3 | own position mapped from the flyable box to `[-1, 1]` |
 | `velocity` | 3 | last realised displacement, in units of the max step |
 | `camera` | 3 | sweep width, in-band flag, signed distance to the best altitude |
-| `idleness_patch` | 49 | egocentric 7×7 view of how stale the ground is |
-| `skyline_patch` | 49 | egocentric 7×7 view of obstacle heights, relative to own altitude |
-| `neighbors` | 16 | 4 nearest neighbours: relative `(dx, dy, dz)` + presence flag |
+| `unexplored_patch` | 49 | 7×7 window: share of ground the swarm has not seen yet |
+| `own_territory_patch` | 49 | 7×7 window: share of ground the drone believes it owns |
+| `others_territory_patch` | 49 | 7×7 window: share of ground it believes other drones own |
+| `idleness_patch` | 49 | 7×7 window: how stale the ground is believed to be |
+| `skyline_patch` | 49 | 7×7 window: obstacle heights relative to own altitude |
+| `neighbors` | 32 | 4 nearest drones from the radio table, 8 values each |
+
+Each neighbour entry holds the direction to where that drone was last heard to
+be, its distance at three scales (the whole map, radio range, and body contact —
+1 when the spheres touch, 0 beyond three body widths), how old the news is, and
+a presence flag. A drone out of radio range is still reported, with stale news.
 
 Patches pool `patch_stride × patch_stride` cells per entry, so a 7×7 window
 covers 14×14 cells (280×280 map units by default). Sizes are configurable via
-`ObservationSpec`; `env.observation_layout()` prints the exact byte layout.
+`ObservationSpec`; `env.observation_layout()` prints the exact layout.
+
+## Communication
+
+Every drone keeps a table with one row per drone of the swarm: last known
+position, a copy of that drone's territory, and the age of the news. Each tick
+the drone refreshes its own row, every other row ages by one, and drones within
+`comm_radius` swap tables, keeping for each row whichever report is fresher.
+News therefore travels hop by hop: a drone knows roughly where the whole swarm
+is, with an explicit age for every piece of information. Maps of idleness and of
+explored ground are merged the same way. `communication=False` switches all of
+it off for ablations.
 
 ## Reward
 
 Per drone, per tick:
 
 ```
-reward = w_coverage · (Σ_cells idleness_before / n_refreshers) / cells_per_scan
-       − w_collision · blocked
-       − w_step  −  w_altitude_energy · (z / ceiling)
-       − w_global_idleness · mean_normalised_idleness
+reward =   w_exploration · new_cells_seen   / frontier_cells
+         + w_territory   · own_cells_seen   / cells_per_scan
+         − w_intrusion   · other_cells_seen / cells_per_scan
+         − w_drone_collision · stopped_by_a_drone
+         − w_collision       · stopped_by_a_building
+         (+ optional terms, off by default)
 ```
 
-Refreshing ground pays in proportion to how long it went unobserved, so the
-policy is pushed to sweep *and* to come back. Cells seen by several drones on
-the same tick split the credit, which prices out clustering. Dividing by the
-size of a full sweep puts the coverage term near **1 per tick for a competent
-patrol** (the baselines score 1.1), which is what makes the other weights
-readable: a collision costs half a good tick. Only `coverage` and `collision`
-are on by default; the rest are there for ablations.
+* **Exploration** (1.0) pays for ground nobody in the swarm has seen yet, shared
+  between drones that discover the same cell at once. It is the whole signal at
+  the start and fades to zero once the map is known — that is phase one.
+* **Territory** (0.5) pays for re-observing ground the drone *owns*: ground it
+  has watched more than anyone else lately. Familiarity decays (half-life ~140
+  ticks), so a drone only keeps what it keeps looking at. This is the term that
+  rewards visiting what is already visited.
+* **Intrusion** (0.5) is the penalty for watching another drone's ground. It is
+  what turns "stay where you have been" into "stay in *your* sub-zone" instead
+  of the whole swarm piling onto the same spot.
+* **Collisions** cost 1.0 against another drone and 0.5 against a building.
+
+Every term is normalised so that 1 means doing it as well as possible for a
+tick. Measured with scripted strategies on `city` (4 drones, 1000 ticks),
+exploring and then hovering in place earns **135** per drone, roaming forever
+**36**, and hovering together from the start **−169**: the reward prefers the
+intended behaviour and has no shortcut in doing nothing.
+
+Optional terms: `territory_idleness` penalises letting one's own sub-zone go
+stale, which makes settled drones sweep their zone instead of hovering; the
+previous whole-map `coverage` reward is kept for comparison. Each term's latest
+value is exposed per drone in `world.reward_terms`.
 
 Episodes never terminate — a patrol has no goal state — they truncate at
 `max_ticks`.
@@ -141,29 +209,31 @@ heatmap_walk                 35.5            65.7         172.0    100.0%     0.
 
 ## Status
 
-The pipeline is validated end to end. A 150k-step smoke run (4 minutes on CPU,
-`--map city --n-drones 4 --max-ticks 500`) already learns the cruise altitude on
-its own — no term tells it where to fly, it finds the scanning band from the
-coverage reward alone:
+A 400k-step run (`--map city --n-drones 4 --max-ticks 800`, ~11 min on CPU),
+profiled over 3 episodes against the roaming baseline:
 
-```
-policy              mean idleness  final idleness  coverage  mean alt    reward
-random_walk                 110.1           124.9     42.4%     120.0    967.27
-aim_random_walk              33.3            34.7     99.6%     120.0   2415.29
-heatmap_walk                 43.5            71.1     99.9%     120.0   2223.52
-ppo (150k steps)             70.9            68.1     87.4%     118.1   1900.68
-```
+| ticks | PPO explored | PPO intrusion | PPO speed | aim_random_walk intrusion | aim_random_walk speed |
+|---|---|---|---|---|---|
+| 0-100 | 86% | 11% | 4.4 | 36% | 5.2 |
+| 100-200 | 92% | 1.2% | 2.8 | 49% | 4.9 |
+| 400-500 | 92% | 1.2% | 3.1 | 48% | 4.9 |
+| 700-800 | 94% | 0.5% | 4.1 | 47% | 4.9 |
 
-The baselines are pinned at 120 by construction; PPO's 118.1 is learned.
-Beating the classical baselines is the next milestone and needs a real training
-budget, not a smoke run.
+The policy learned the partition: after the first 100 ticks each drone keeps to
+its own ground (intrusion ~1% vs ~50% for the baseline), with zero drone
+collisions. It slows down but does not become static, and leaves ~6% of the map
+unexplored. Longer training, or tuning `territory` against `exploration`, are
+the next steps.
 
 ## Maps
 
 `clean`, `big_clean`, `city`, `square_obstacle`, `maze_corridors`,
 `indoor_rooms`, `scattered_islands` — the seven from the Elixir registry.
-Roof heights are the only free parameters the 3D port adds; they live as module
-constants in `src/swarm_env/maps/impl.py` so experiments can vary them.
+Every finite roof is redrawn uniformly in `building_height_range` (30–180 by
+default) on each reset, so a policy cannot memorise one skyline: some roofs sit
+below the top of the scanning band (120) and can be overflown while scanning,
+others cannot. `indoor_rooms` keeps infinite walls. The nominal heights in
+`src/swarm_env/maps/impl.py` apply with `random_building_heights=False`.
 
 ## Layout
 
@@ -172,14 +242,15 @@ src/swarm_env/
   geometry.py      3D port of Simulator.Algorithms.Helpers.Geometry
   maps/            MapParams, Structure, the seven ported maps
   coverage.py      idleness grid + the altitude-dependent camera model
-  world.py         SwarmWorld: movement, sensing, comms, reward
+  world.py         SwarmWorld: spheres, collisions, gossip, territory, reward
   observations.py  the local observation vector
   env.py           Gymnasium env (one learner + a classical swarm)
   vec_env.py       SB3 VecEnv (drone = sub-environment, shared world)
   baselines/       classical policies ported from the Elixir algorithms
-  render.py        top-down matplotlib renderer
-scripts/           train, evaluate, export to ONNX
-tests/             141 tests, including parity with the Elixir semantics
+  rollout.py       actors (baseline or trained model) + scenario save/load
+  render.py        top-down, 3D and metrics views (matplotlib)
+scripts/           train, evaluate, watch, export to ONNX
+tests/             201 tests, including parity with the Elixir semantics
 ```
 
 ## Tests

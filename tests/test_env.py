@@ -9,7 +9,7 @@ from gymnasium.utils.env_checker import check_env
 
 import swarm_env  # noqa: F401  (registers the env id)
 from swarm_env.env import SwarmPatrolEnv
-from swarm_env.observations import ObservationSpec
+from swarm_env.observations import NEIGHBOR_FEATURES, ObservationSpec
 from swarm_env.world import SwarmConfig
 
 
@@ -77,7 +77,8 @@ class TestObservationLayout:
         custom = SwarmPatrolEnv(
             config=SwarmConfig(map="clean", n_drones=2), observation_spec=spec
         )
-        expected = 3 + 3 + 3 + 25 + 25 + 8
+        # 9 own-state values, five 5x5 patches, two neighbour slots.
+        expected = 9 + 5 * 25 + 2 * len(NEIGHBOR_FEATURES)
         assert custom.observations.size == expected
 
     def test_position_block_maps_the_flyable_box_to_minus_one_one(self, env):
@@ -101,19 +102,79 @@ class TestObservationLayout:
         assert np.all(observation[alone.observations.slice_of("neighbors")] == 0.0)
 
     def test_neighbor_slots_fill_nearest_first(self):
-        crowded = SwarmPatrolEnv(map="clean", n_drones=3, detection_radius=500.0)
+        crowded = SwarmPatrolEnv(map="clean", n_drones=3, comm_radius=500.0, companion_policy="static")
         crowded.reset(seed=0)
         world = crowded.world
-        world.positions[0] = [100.0, 100.0, 50.0]
-        world.positions[1] = [400.0, 100.0, 50.0]
-        world.positions[2] = [110.0, 100.0, 50.0]
-        world.neighbors = world._compute_neighbors()
+        world.positions[:] = [[100.0, 100.0, 50.0], [400.0, 100.0, 50.0], [120.0, 100.0, 50.0]]
+        crowded.step(np.zeros(3, dtype=np.float32))  # a round of gossip at these spots
 
+        width = len(NEIGHBOR_FEATURES)
         block = crowded.observations.build(0)[crowded.observations.slice_of("neighbors")]
-        # First slot holds the closest drone (index 2, ten units away).
-        assert block[0] == pytest.approx(10.0 / 500.0, abs=1e-6)
-        assert block[3] == 1.0
-        assert block[7] == 1.0  # second slot occupied by the far drone
+        first, second = block[:width], block[width : 2 * width]
+        diagonal = float(np.linalg.norm(world.map.extent))
+
+        # Nearest first: drone 2, twenty units along +x.
+        assert first[:3].tolist() == pytest.approx([1.0, 0.0, 0.0])
+        assert first[3] == pytest.approx(20.0 / diagonal)
+        assert first[-1] == 1.0 and second[-1] == 1.0
+        assert second[3] > first[3]
+
+    def test_contact_feature_warns_before_bodies_touch(self):
+        env = SwarmPatrolEnv(map="clean", n_drones=2, comm_radius=500.0, companion_policy="static")
+        env.reset(seed=0)
+        world = env.world
+        contact = NEIGHBOR_FEATURES.index("contact")
+        width = len(NEIGHBOR_FEATURES)
+
+        def contact_at(distance: float) -> float:
+            world.positions[:] = [[100.0, 100.0, 50.0], [100.0 + distance, 100.0, 50.0]]
+            env.step(np.zeros(3, dtype=np.float32))
+            block = env.observations.build(0)[env.observations.slice_of("neighbors")]
+            return float(block[:width][contact])
+
+        body = 2 * world.config.drone_radius
+        assert contact_at(body) == pytest.approx(1.0)
+        assert contact_at(2 * body) == pytest.approx(0.5)
+        assert contact_at(10 * body) == pytest.approx(0.0)
+
+    def test_news_from_out_of_range_drones_shows_its_age(self):
+        env = SwarmPatrolEnv(map="big_clean", n_drones=2, comm_radius=50.0, companion_policy="static")
+        env.reset(seed=0)
+        world = env.world
+        world.positions[1] = [900.0, 250.0, 50.0]  # far away, after the spawn gossip
+        for _ in range(10):
+            env.step(np.zeros(3, dtype=np.float32))
+
+        staleness = NEIGHBOR_FEATURES.index("staleness")
+        block = env.observations.build(0)[env.observations.slice_of("neighbors")]
+        assert block[staleness] == pytest.approx(10.0 / world.config.max_idleness)
+        present = NEIGHBOR_FEATURES.index("present")
+        assert block[present] == 1.0  # still reported: the drone knows it exists
+
+    def test_unexplored_patch_marks_ground_nobody_has_seen(self):
+        env = SwarmPatrolEnv(map="big_clean", n_drones=1)
+        observation, _ = env.reset(seed=0)
+        patch = observation[env.observations.slice_of("unexplored_patch")]
+        centre = len(patch) // 2
+
+        assert patch[centre] == pytest.approx(0.0)  # right under the drone
+        assert patch.max() == pytest.approx(1.0)  # the far edge of the window
+
+    def test_territory_patches_split_mine_from_theirs(self):
+        env = SwarmPatrolEnv(map="clean", n_drones=2, comm_radius=1000.0, companion_policy="static")
+        env.reset(seed=0)
+        world = env.world
+        world.familiarity[1].fill(10.0)  # drone 1 owns everything...
+        world.familiarity[0].fill(0.0)
+        world.positions[0] = [100.0, 100.0, 60.0]
+        world.positions[1] = [400.0, 400.0, 60.0]
+        env.step(np.zeros(3, dtype=np.float32))  # ...and drone 0 hears about it
+
+        observation = env.observations.build(0)
+        theirs = observation[env.observations.slice_of("others_territory_patch")]
+        mine = observation[env.observations.slice_of("own_territory_patch")]
+        assert theirs.max() > 0.5
+        assert mine.max() < theirs.max()
 
     def test_skyline_block_is_relative_to_the_drone_altitude(self):
         city = SwarmPatrolEnv(map="city", n_drones=1)

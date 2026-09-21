@@ -21,15 +21,26 @@ one shared world::
 
 from __future__ import annotations
 
-from typing import Any
+import os
 
-from gymnasium.envs.registration import register
+# On Windows, Anaconda's MKL-linked numpy and the PyTorch wheel each bring their
+# own OpenMP runtime (libomp.dll / libiomp5md.dll). If torch loads first and a
+# later BLAS call wakes MKL's threads — matplotlib's 3D projection is enough —
+# the process aborts with "OMP: Error #15". Pinning MKL to its sequential layer
+# avoids loading the second runtime at all; the arrays here are far too small
+# for BLAS threading to matter. MKL reads this when numpy is first imported, so
+# it only helps if nothing imported numpy before this package.
+os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
 
-from swarm_env.coverage import CoverageGrid, SensorSpec
-from swarm_env.env import SwarmPatrolEnv
-from swarm_env.maps import MapParams, Structure, available_maps, get_map
-from swarm_env.observations import ObservationBuilder, ObservationSpec
-from swarm_env.world import RewardWeights, SwarmConfig, SwarmWorld
+from typing import Any  # noqa: E402
+
+from gymnasium.envs.registration import register  # noqa: E402
+
+from swarm_env.coverage import CoverageGrid, SensorSpec  # noqa: E402
+from swarm_env.env import SwarmPatrolEnv  # noqa: E402
+from swarm_env.maps import MapParams, Structure, available_maps, get_map  # noqa: E402
+from swarm_env.observations import ObservationBuilder, ObservationSpec  # noqa: E402
+from swarm_env.world import RewardWeights, SwarmConfig, SwarmWorld  # noqa: E402
 
 __version__ = "0.1.0"
 

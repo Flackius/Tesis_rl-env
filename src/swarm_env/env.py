@@ -120,6 +120,7 @@ class SwarmPatrolEnv(gym.Env):
         info["drone_index"] = 0
         info["swarm_reward"] = float(rewards.sum())
         info["blocked"] = bool(self.world.blocked[0])
+        info["drone_blocked"] = bool(self.world.drone_blocked[0])
 
         observation = self.observations.build(0)
         truncated = self.world.truncated
