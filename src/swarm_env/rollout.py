@@ -119,10 +119,10 @@ def config_from_dict(data: dict[str, Any]) -> SwarmConfig:
     known = {f.name for f in fields(SwarmConfig)}
     values = {key: value for key, value in data.items() if key in known}
 
-    if isinstance(values.get("sensor"), dict):
-        values["sensor"] = SensorSpec(**values["sensor"])
-    if isinstance(values.get("rewards"), dict):
-        values["rewards"] = RewardWeights(**values["rewards"])
+    for key, cls in (("sensor", SensorSpec), ("rewards", RewardWeights)):
+        if isinstance(values.get(key), dict):
+            accepted = {f.name for f in fields(cls)}
+            values[key] = cls(**{k: v for k, v in values[key].items() if k in accepted})
     return SwarmConfig(**values)
 
 

@@ -5,7 +5,9 @@ outside this state for information — the drone only knows what it has locally
 and what the environment tells it"*. The observation built here respects that
 rule. A drone sees:
 
-* its own position, velocity and camera state;
+* its own position, velocity and camera state, and whether its last move was
+  stopped by a structure or by another drone — without that, a drone pushed
+  against a wall looks exactly like one hovering on purpose;
 * egocentric windows of what it **believes** about the ground around it —
   which cells the swarm has not explored yet, which cells are its own
   territory, which belong to someone else, and how stale each cell is — built
@@ -98,7 +100,7 @@ class ObservationBuilder:
 
     def _build_layout(self) -> dict[str, tuple[int, int]]:
         """Map each block of the vector to ``(offset, length)``."""
-        blocks = [("position", 3), ("velocity", 3), ("camera", 3)]
+        blocks = [("position", 3), ("velocity", 3), ("contact", 2), ("camera", 3)]
         blocks += [(name, self.spec.patch_len) for name in self.PATCHES]
         blocks.append(("neighbors", len(NEIGHBOR_FEATURES) * self.spec.n_neighbor_slots))
 
@@ -122,6 +124,9 @@ class ObservationBuilder:
         parts = [
             self._position_block(position),
             self._velocity_block(world.velocities[drone_index]),
+            np.array(
+                [float(world.blocked[drone_index]), float(world.drone_blocked[drone_index])]
+            ),
             self._camera_block(position),
             self._fraction_patch(unexplored, position),
             self._fraction_patch(mine, position),

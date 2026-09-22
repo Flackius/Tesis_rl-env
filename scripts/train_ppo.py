@@ -97,7 +97,7 @@ def build_config(args: argparse.Namespace) -> SwarmConfig:
             exploration=args.w_exploration,
             territory=args.w_territory,
             intrusion=args.w_intrusion,
-            territory_idleness=args.w_territory_idleness,
+            territory_patrol=args.w_territory_patrol,
             coverage=args.w_coverage,
             collision=args.w_collision,
             drone_collision=args.w_drone_collision,
@@ -159,8 +159,9 @@ def main() -> None:
     rewards.add_argument("--w-exploration", type=float, default=1.0)
     rewards.add_argument("--w-territory", type=float, default=0.5)
     rewards.add_argument("--w-intrusion", type=float, default=0.5)
-    rewards.add_argument("--w-territory-idleness", type=float, default=0.0,
-                         help="> 0 makes settled drones sweep their sub-zone")
+    rewards.add_argument("--w-territory-patrol", type=float, default=1.0,
+                         help="pay for refreshing stale ground of one's own zone; "
+                              "keeps settled drones sweeping instead of hovering")
     rewards.add_argument("--w-coverage", type=float, default=0.0,
                          help="previous whole-map patrol reward, for comparison")
     rewards.add_argument("--w-collision", type=float, default=0.5)

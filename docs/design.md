@@ -103,6 +103,19 @@ position at the start of a tick is already clear, so the loop always ends — at
 worst with the whole swarm in place. A stopped drone gets the
 `drone_collision` penalty; a drone that was not moving is never blamed.
 
+**Walls: sliding instead of stopping.** Elixir rejects a colliding move
+outright. With a learned policy that rule produced drones frozen against
+buildings: a rejected move leaves the drone where it was, so its next
+observation is the same and a deterministic policy repeats the same blocked
+move. Measured on the first territorial model (`city`, 4 drones, 800 ticks), two
+of four drones spent 520–700 ticks pushing against one wall, and every tick they
+were "still" was a blocked tick. Now a blocked move keeps its longest
+collision-free part — sliding along the wall, or only climbing — and the
+observation carries two `contact` flags (stopped by a building / by a drone), so
+being stuck is visible to the policy. The collision penalty applies either way,
+so avoiding walls is still learned. `wall_sliding=False` restores the Elixir
+rule.
+
 Walls still collide with the drone's **centre**, exactly as in Elixir; inflating
 every polygon by the radius is a possible refinement, not done yet.
 
@@ -170,14 +183,15 @@ sub-zones and have each drone keep to its own. Per drone, per tick:
 ```
 exploration = Σ_{cells nobody had seen, seen now} 1 / n_discoverers(cell)   / frontier_cells
 territory   = |cells seen now that the drone owned|                        / cells_per_scan
+patrol      = Σ_{own cells seen now} max(idleness − 1, 0)                   / cells_per_scan
 intrusion   = |cells seen now that another drone owned|                    / cells_per_scan
 
 reward =   w_exploration · exploration          (1.0)
          + w_territory   · territory            (0.5)
+         + w_territory_patrol · patrol          (1.0)
          − w_intrusion   · intrusion            (0.5)
          − w_drone_collision · stopped_by_drone (1.0)
          − w_collision       · stopped_by_wall  (0.5)
-         − w_territory_idleness · own_staleness (0.0)
          + w_coverage · previous_patrol_gain    (0.0)
          − w_step − w_altitude_energy · z/ceiling − w_global_idleness · mean_idleness
 ```
@@ -208,33 +222,43 @@ Design points:
   against a collision penalty of 0.5, and PPO solved it by climbing above every
   rooftop — where nothing can block a move — and never patrolling again.
 * **No shortcut in doing nothing.** Hiding above the scanning band earns exactly
-  zero, and hovering together at the spawn point is strongly negative because
-  the drones watch each other's ground. Scripted strategies on `city` (4 drones,
-  1000 ticks, 3 seeds) order as intended, per drone:
+  zero, and hovering together at the spawn point is negative because the drones
+  watch each other's ground.
+* **Settled, not frozen.** The first version had no reason to move once
+  settled: in test runs two drones covered their zones well while two others
+  froze and left ground unwatched. `territory_patrol` fixes that. It pays for
+  each own cell refreshed by how long it went unwatched, minus the one tick of
+  ageing every cell gets before the camera looks; without that `− 1` a hovering
+  drone was paid ~1 per tick for "refreshing" what it never left, which the
+  first scripted check caught. A drone now earns nothing by hovering and more
+  the larger the zone it keeps fresh, while intrusion keeps zones apart.
 
-  | strategy | total | 2nd half | late intrusion |
-  |---|---|---|---|
-  | hover together from the start | −169 | −88 | 71% |
-  | explore, then hover (at 97% explored) | **135** | **92** | 24% |
-  | roam forever (`aim_random_walk`) | 36 | −4 | 60% |
+  Scripted check, `city`, 4 drones, from the same explored map with one drone
+  per quadrant, next 400 ticks, 5 seeds:
 
-  `tests/test_world.py::test_explore_then_settle_is_what_pays` pins this order.
-* **Static or sweeping.** With the defaults a settled drone gains nothing by
-  moving inside its zone, so it may stay nearly still. `territory_idleness`
-  penalises letting one's own cells go stale (1 for a drone that owns nothing),
-  which turns settling into sweeping one's sub-zone.
+  | strategy | swarm reward |
+  |---|---|
+  | sweep a radius-70 area around one's post | **806 – 1158** |
+  | freeze in place | 530 – 712 |
+  | roam the whole map (`aim_random_walk`) | −28 – 283 |
+
+  `tests/test_world.py::test_once_the_map_is_known_sweeping_your_zone_pays_most`
+  pins this order. Without the spread-out start the comparison is noisy: where a
+  scripted explorer stops is arbitrary, and two drones stopping on top of each
+  other rightly makes any stay-put strategy pay for the overlap.
 * The previous whole-map reward (`coverage`: refreshing stale ground anywhere,
   split between drones that see it together) is still available at weight 0,
   for comparison.
 
 ### Observation
 
-One flat, normalised `float32` vector (286 values by default), all of it local:
+One flat, normalised `float32` vector (288 values by default), all of it local:
 
 | block | size | why |
 |---|---|---|
 | `position` | 3 | the drone knows where it is (GPS); also encodes map bounds |
-| `velocity` | 3 | last realised displacement — reveals a stopped move |
+| `velocity` | 3 | last realised displacement |
+| `contact` | 2 | last move stopped by a building / by another drone |
 | `camera` | 3 | sweep width, in-band flag, signed distance to `best_altitude` |
 | `unexplored_patch` | 49 | where the exploration reward is still to be earned |
 | `own_territory_patch` | 49 | the ground the territory reward pays for |

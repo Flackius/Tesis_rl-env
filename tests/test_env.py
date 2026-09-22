@@ -77,8 +77,8 @@ class TestObservationLayout:
         custom = SwarmPatrolEnv(
             config=SwarmConfig(map="clean", n_drones=2), observation_spec=spec
         )
-        # 9 own-state values, five 5x5 patches, two neighbour slots.
-        expected = 9 + 5 * 25 + 2 * len(NEIGHBOR_FEATURES)
+        # 11 own-state values, five 5x5 patches, two neighbour slots.
+        expected = 11 + 5 * 25 + 2 * len(NEIGHBOR_FEATURES)
         assert custom.observations.size == expected
 
     def test_position_block_maps_the_flyable_box_to_minus_one_one(self, env):
@@ -150,6 +150,23 @@ class TestObservationLayout:
         assert block[staleness] == pytest.approx(10.0 / world.config.max_idleness)
         present = NEIGHBOR_FEATURES.index("present")
         assert block[present] == 1.0  # still reported: the drone knows it exists
+
+    def test_contact_block_says_when_a_wall_stopped_the_drone(self):
+        from swarm_env.maps.base import MapParams, Structure
+
+        wall = MapParams(
+            name="wall", width=100, height=100, ceiling=100, spawn_point=(10.0, 50.0, 30.0),
+            structures=(Structure(id=1, points=((20, 0), (30, 0), (30, 100), (20, 100))),),
+        )
+        env = SwarmPatrolEnv(map=wall, n_drones=1, max_step=20.0)
+        env.reset(seed=0)
+        contact = env.observations.slice_of("contact")
+
+        observation, *_ = env.step(np.array([1.0, 0.0, 0.0], dtype=np.float32))
+        assert observation[contact].tolist() == [1.0, 0.0]
+
+        observation, *_ = env.step(np.array([-1.0, 0.0, 0.0], dtype=np.float32))
+        assert observation[contact].tolist() == [0.0, 0.0]
 
     def test_unexplored_patch_marks_ground_nobody_has_seen(self):
         env = SwarmPatrolEnv(map="big_clean", n_drones=1)

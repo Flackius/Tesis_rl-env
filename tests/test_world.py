@@ -188,6 +188,64 @@ class TestMovement:
         assert np.allclose(world.positions[0], before)
         assert bool(world.blocked[0])
 
+    def test_a_diagonal_move_into_a_wall_slides_along_it(self):
+        config = SwarmConfig(
+            map=wall_map(height=math.inf), n_drones=1, max_step=20.0,
+            random_building_heights=False,
+        )
+        world = SwarmWorld(config)
+        before = world.positions[0].copy()
+
+        world.step(np.array([[1.0, 1.0, 0.0]]))
+
+        assert world.positions[0][0] == pytest.approx(before[0])  # the wall holds in x
+        assert world.positions[0][1] == pytest.approx(before[1] + 20.0)  # slides in y
+        assert bool(world.blocked[0])  # and it still counts as hitting the wall
+
+    def test_sliding_can_mean_climbing_over_the_roof(self):
+        config = SwarmConfig(
+            map=wall_map(height=40.0), n_drones=1, max_step=20.0,
+            random_building_heights=False,
+        )
+        world = SwarmWorld(config)
+        world.positions[0] = [15.0, 50.0, 30.0]
+
+        world.step(np.array([[1.0, 0.0, 1.0]]))  # into the wall, climbing
+
+        assert world.positions[0][2] > 30.0
+        assert bool(world.blocked[0])
+
+    def test_without_sliding_a_blocked_move_is_rejected_whole(self):
+        config = SwarmConfig(
+            map=wall_map(height=math.inf), n_drones=1, max_step=20.0,
+            random_building_heights=False, wall_sliding=False,
+        )
+        world = SwarmWorld(config)
+        before = world.positions[0].copy()
+
+        world.step(np.array([[1.0, 1.0, 0.0]]))
+
+        assert np.allclose(world.positions[0], before)
+
+    def test_a_drone_pressed_against_a_wall_is_never_frozen_by_it(self):
+        """Any move with a component along the wall still gets through."""
+        config = SwarmConfig(
+            map=wall_map(height=math.inf), n_drones=1, max_step=5.0,
+            random_building_heights=False,
+        )
+        world = SwarmWorld(config)
+        world.positions[0] = [19.0, 50.0, 30.0]  # touching the wall
+        rng = np.random.default_rng(0)
+
+        for _ in range(50):
+            action = rng.uniform(-1.0, 1.0, size=3)
+            action[0] = 1.0  # always pushing into the wall
+            before = world.positions[0].copy()
+            world.step(action[None, :])
+            moved = np.linalg.norm(world.positions[0] - before)
+            assert moved > 0.0 or np.allclose(action[1:] * 5.0, 0.0)
+            assert world.positions[0][0] <= 20.0
+
     def test_a_finite_building_can_be_overflown(self):
         config = SwarmConfig(
             map=wall_map(height=20.0), n_drones=1, max_step=20.0,
@@ -471,36 +529,86 @@ class TestReward:
         assert world.reward_terms["intrusion"][0] > 0.9
         assert world.reward_terms["territory"][0] == pytest.approx(0.0)
 
-    def test_explore_then_settle_is_what_pays(self):
-        """The ordering the reward exists to create.
-
-        Hovering together from the start is punished (the drones watch each
-        other's ground), roaming forever keeps intruding once the map is known,
-        and exploring first and then settling is worth the most.
-        """
-        ticks = 800
-
-        def total_reward(strategy: str) -> float:
-            world = SwarmWorld(SwarmConfig(map="city", n_drones=4, max_ticks=ticks))
+    def test_hovering_together_from_the_start_is_punished(self):
+        """No shortcut in doing nothing: the drones watch each other's ground."""
+        def total_reward(policy_name: str) -> float:
+            world = SwarmWorld(SwarmConfig(map="city", n_drones=4, max_ticks=300))
             world.reset(seed=0)
-            explorer = get_baseline("aim_random_walk")
-            explorer.reset(world, seed=0)
-            still = get_baseline("hover")
-            indices = np.arange(4)
-
-            settled = False
+            policy = get_baseline(policy_name)
+            policy.reset(world, seed=0)
             total = 0.0
-            for _ in range(ticks):
-                settled = settled or (
-                    strategy == "settle" and world.coverage.coverage_fraction() >= 0.97
-                )
-                policy = still if strategy == "still" or settled else explorer
-                rewards, _ = world.step(policy.act(world, indices))
+            for _ in range(300):
+                rewards, _ = world.step(policy.act(world, np.arange(4)))
                 total += float(rewards.sum())
             return total
 
-        still, settle, roam = (total_reward(s) for s in ("still", "settle", "roam"))
-        assert settle > roam > still
+        assert total_reward("hover") < 0.0 < total_reward("aim_random_walk")
+
+    def test_once_the_map_is_known_sweeping_your_zone_pays_most(self):
+        """The ordering the settled phase exists to create.
+
+        From the same explored world, with one drone per quadrant, three ways
+        to spend the next 400 ticks: freeze in place, sweep a small area around
+        one's post, or keep roaming the whole map. Freezing earns no patrol pay
+        and roaming keeps intruding; sweeping one's own sub-zone must beat both.
+
+        The drones are spread out first because where a scripted explorer
+        happens to stop is arbitrary: if two drones stop on top of each other,
+        any strategy that stays put is rightly penalised for the overlap.
+        """
+        import copy
+
+        world = SwarmWorld(SwarmConfig(map="city", n_drones=4, max_ticks=3000))
+        world.reset(seed=1)
+        explorer = get_baseline("aim_random_walk")
+        explorer.reset(world, seed=1)
+        indices = np.arange(4)
+        while world.coverage.coverage_fraction() < 0.97:
+            world.step(explorer.act(world, indices))
+
+        def phase_two_reward(strategy: str, ticks: int = 400, radius: float = 70.0) -> float:
+            w = copy.deepcopy(world)
+            roamer = copy.deepcopy(explorer)
+            still = get_baseline("hover")
+            rng = np.random.default_rng(0)
+            # One post per quadrant, in the open streets between city blocks.
+            w.positions[:, :2] = [[125.0, 63.0], [375.0, 63.0], [125.0, 437.0], [375.0, 437.0]]
+            w.positions[:, 2] = w.config.sensor.best_altitude
+            anchors = w.positions.copy()
+            targets = anchors.copy()
+
+            total = 0.0
+            for _ in range(ticks):
+                if strategy == "freeze":
+                    actions = still.act(w, indices)
+                elif strategy == "roam":
+                    actions = roamer.act(w, indices)
+                else:
+                    actions = np.zeros((4, 3))
+                    for i in indices:
+                        position = w.positions[i]
+                        if (
+                            np.linalg.norm(targets[i, :2] - position[:2]) < 3.0
+                            or w.drone_blocked[i]
+                            or w.blocked[i]
+                        ):
+                            angle = rng.uniform(0.0, 2.0 * np.pi)
+                            offset = radius * np.sqrt(rng.uniform()) * np.array(
+                                [np.cos(angle), np.sin(angle)]
+                            )
+                            targets[i, :2] = np.clip(
+                                anchors[i, :2] + offset, 0.0, [w.map.width, w.map.height]
+                            )
+                        heading = targets[i, :2] - position[:2]
+                        distance = np.linalg.norm(heading)
+                        if distance > 1e-9:
+                            actions[i, :2] = heading / distance
+                rewards, _ = w.step(actions)
+                total += float(rewards.sum())
+            return total
+
+        sweep, freeze, roam = (phase_two_reward(s) for s in ("sweep", "freeze", "roam"))
+        assert sweep > freeze > roam
 
     def test_hiding_above_the_rooftops_earns_nothing(self):
         world = SwarmWorld(SwarmConfig(map="city", n_drones=4, max_ticks=100))
@@ -512,12 +620,40 @@ class TestReward:
             total += float(rewards.sum())
         assert total == pytest.approx(0.0)
 
-    def test_owning_nothing_counts_as_fully_stale_ground(self):
-        config = SwarmConfig(map="clean", n_drones=1, claim_threshold=1e9,
-                             rewards=only(territory_idleness=1.0))
+    def test_hovering_earns_no_patrol_pay(self):
+        config = SwarmConfig(map="clean", n_drones=1, rewards=only(territory_patrol=1.0))
         world = SwarmWorld(config)
-        rewards, _ = world.step(hover(1))
-        assert rewards[0] == pytest.approx(-1.0)
+        world.positions[0, 2] = config.sensor.best_altitude
+        for _ in range(3):
+            world.step(hover(1))  # let the wider footprint settle in
+
+        for _ in range(20):
+            rewards, _ = world.step(hover(1))
+            assert rewards[0] == pytest.approx(0.0)
+
+    def test_sweeping_back_over_your_own_ground_pays(self):
+        config = SwarmConfig(map="big_clean", n_drones=1, rewards=only(territory_patrol=1.0))
+        world = SwarmWorld(config)
+        world.positions[0, 2] = config.sensor.best_altitude
+
+        # Out and back along x: the way back re-enters ground left stale.
+        total = 0.0
+        for direction in (1.0, -1.0):
+            for _ in range(40):
+                rewards, _ = world.step(np.array([[direction, 0.0, 0.0]]))
+                total += float(rewards[0])
+        assert total > 0.0
+
+    def test_patrol_pays_only_for_your_own_ground(self):
+        world = SwarmWorld(SwarmConfig(map="clean", n_drones=2))
+        world.familiarity[1].fill(10.0)  # drone 1 owns the whole map
+        world.coverage.idleness[world.coverage.patrollable] = 50.0  # and it is stale
+        world.positions[0, 2] = world.config.sensor.best_altitude
+
+        world.step(hover(2))
+
+        assert world.reward_terms["territory_patrol"][0] == pytest.approx(0.0)
+        assert world.reward_terms["intrusion"][0] > 0.9
 
     def test_structure_collision_penalty(self):
         config = SwarmConfig(

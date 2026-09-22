@@ -17,7 +17,7 @@ back inside the Elixir simulator through Ortex; training never happens in Elixir
 | Agent | `PointAgent`, a point `%{x, y}` | a **sphere** of radius 5 at `(x, y, z)` |
 | Map | `width × height`, polygon structures | `width × height × ceiling`, polygons **extruded to a roof height**, drawn at random each episode |
 | Movement | algorithm returns the next position | continuous velocity command in `[-1, 1]³` |
-| Collision with walls | move rejected, drone stays put | same rule, clipped to the part of the path flown below the roof |
+| Collision with walls | move rejected, drone stays put | the drone slides along the wall (keeps the part of the move that is free); tested only on the path flown below the roof |
 | Collision between drones | none (points overlap) | move rejected if two spheres would touch at any moment of the tick |
 | Spawn | every agent on one point | tight formation around the spawn point |
 | Comms | `CommunicationRelay` within radius 50 + `KnowledgeStore` | gossip within `comm_radius` (150): tables of last known position and territory of every drone, relayed hop by hop, fresher entry wins |
@@ -29,7 +29,8 @@ Map footprints, spawn points and polygons are copied verbatim from
 drift from the simulator fails the suite. Every extension above has a switch
 back to the Elixir behaviour: `drone_radius=0, spawn_spacing=0` gives
 overlapping point agents on one spawn point, `comm_radius=50` the Elixir radio,
-`random_building_heights=False` the fixed per-map roofs.
+`random_building_heights=False` the fixed per-map roofs, `wall_sliding=False`
+the reject-the-whole-move collision rule.
 
 ### Why altitude matters
 
@@ -117,13 +118,14 @@ prints a one-line summary to the terminal.
 `(max_step, max_step, max_vertical_step)`; the default `max_step` of 5 matches
 the Elixir algorithms' step size.
 
-**Observation** — one flat `Box(-1, 1, (286,))` vector. Everything in it is
+**Observation** — one flat `Box(-1, 1, (288,))` vector. Everything in it is
 something the drone saw itself or heard over the radio:
 
 | block | size | meaning |
 |---|---|---|
 | `position` | 3 | own position mapped from the flyable box to `[-1, 1]` |
 | `velocity` | 3 | last realised displacement, in units of the max step |
+| `contact` | 2 | last move stopped by a building / by another drone |
 | `camera` | 3 | sweep width, in-band flag, signed distance to the best altitude |
 | `unexplored_patch` | 49 | 7×7 window: share of ground the swarm has not seen yet |
 | `own_territory_patch` | 49 | 7×7 window: share of ground the drone believes it owns |
@@ -157,9 +159,10 @@ it off for ablations.
 Per drone, per tick:
 
 ```
-reward =   w_exploration · new_cells_seen   / frontier_cells
-         + w_territory   · own_cells_seen   / cells_per_scan
-         − w_intrusion   · other_cells_seen / cells_per_scan
+reward =   w_exploration    · new_cells_seen / frontier_cells
+         + w_territory      · own_cells_seen / cells_per_scan
+         + w_territory_patrol · Σ_own_cells_seen (ticks unwatched − 1) / cells_per_scan
+         − w_intrusion      · other_cells_seen / cells_per_scan
          − w_drone_collision · stopped_by_a_drone
          − w_collision       · stopped_by_a_building
          (+ optional terms, off by default)
@@ -172,21 +175,27 @@ reward =   w_exploration · new_cells_seen   / frontier_cells
   has watched more than anyone else lately. Familiarity decays (half-life ~140
   ticks), so a drone only keeps what it keeps looking at. This is the term that
   rewards visiting what is already visited.
+* **Territory patrol** (1.0) pays for refreshing one's own ground in proportion
+  to how long each cell went unwatched. A hovering drone earns nothing from it —
+  what it keeps looking at never goes stale — while a drone sweeping its zone
+  earns more the larger the zone it keeps fresh. This is what keeps settled
+  drones moving through their sub-zone instead of freezing, and what pulls them
+  into ground nobody is watching.
 * **Intrusion** (0.5) is the penalty for watching another drone's ground. It is
   what turns "stay where you have been" into "stay in *your* sub-zone" instead
   of the whole swarm piling onto the same spot.
 * **Collisions** cost 1.0 against another drone and 0.5 against a building.
 
 Every term is normalised so that 1 means doing it as well as possible for a
-tick. Measured with scripted strategies on `city` (4 drones, 1000 ticks),
-exploring and then hovering in place earns **135** per drone, roaming forever
-**36**, and hovering together from the start **−169**: the reward prefers the
-intended behaviour and has no shortcut in doing nothing.
+tick. Checked with scripted strategies on `city` (4 drones): from the same
+explored map with one drone per quadrant, the next 400 ticks earn about
+**900–1150** for sweeping a small area around one's post, **530–710** for
+freezing in place and **−30–280** for roaming the whole map (5 seeds). Hovering
+together from the start is negative. The reward prefers the intended behaviour
+and has no shortcut in doing nothing.
 
-Optional terms: `territory_idleness` penalises letting one's own sub-zone go
-stale, which makes settled drones sweep their zone instead of hovering; the
-previous whole-map `coverage` reward is kept for comparison. Each term's latest
-value is exposed per drone in `world.reward_terms`.
+The previous whole-map `coverage` reward is kept, at weight 0, for comparison.
+Each term's latest value is exposed per drone in `world.reward_terms`.
 
 Episodes never terminate — a patrol has no goal state — they truncate at
 `max_ticks`.

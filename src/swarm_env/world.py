@@ -56,7 +56,7 @@ REWARD_TERMS = (
     "exploration",
     "territory",
     "intrusion",
-    "territory_idleness",
+    "territory_patrol",
     "coverage",
     "collision",
     "drone_collision",
@@ -82,10 +82,12 @@ class RewardWeights:
         intrusion: penalty for observing ground another drone owns; ``1`` is the
             whole footprint on someone else's ground. It is what splits the map
             into separate sub-zones instead of letting drones pile up.
-        territory_idleness: penalty for letting the drone's own ground go stale
-            (mean normalised idleness of the cells it owns, ``1`` if it owns
-            none). Off by default, so settled drones may stay nearly still; turn
-            it on to make each drone sweep its sub-zone instead of hovering.
+        territory_patrol: pay for refreshing the drone's own ground, in
+            proportion to how long each cell had gone unobserved. A drone that
+            hovers earns nothing from it — what it sees never goes stale — while
+            one that sweeps its sub-zone earns more the larger the zone it keeps.
+            This is what keeps settled drones moving through their zone, and
+            growing it into ground nobody watches, instead of freezing.
         coverage: the previous, whole-map patrol reward — pay for refreshing
             stale ground wherever it is. Off by default; kept for comparison.
         collision: penalty on a tick whose move was stopped by a structure.
@@ -100,7 +102,7 @@ class RewardWeights:
     exploration: float = 1.0
     territory: float = 0.5
     intrusion: float = 0.5
-    territory_idleness: float = 0.0
+    territory_patrol: float = 1.0
     coverage: float = 0.0
     collision: float = 0.5
     drone_collision: float = 1.0
@@ -146,6 +148,13 @@ class SwarmConfig:
             formation; defaults to three drone radii. ``0`` spawns every drone
             on the spawn point, as Elixir does, and needs ``drone_radius=0``.
         spawn_jitter: radius of a uniform perturbation added to each slot.
+        wall_sliding: when a move would hit a structure, keep the part of it
+            that is still possible — slide along the wall, or only climb —
+            instead of cancelling the whole move. Without it a drone pushing
+            into a wall sees the same state tick after tick, and a
+            deterministic policy repeats the same blocked move forever.
+            ``False`` restores the Elixir rule of rejecting the move outright.
+            The collision penalty applies either way.
         communication: whether drones exchange anything at all. Without it a
             drone only knows its own position and what its own camera saw.
         local_belief: when ``True`` (default) each drone observes only what it
@@ -170,6 +179,7 @@ class SwarmConfig:
     building_height_range: tuple[float, float] = (30.0, 180.0)
     spawn_spacing: float | None = None
     spawn_jitter: float = 0.0
+    wall_sliding: bool = True
     communication: bool = True
     local_belief: bool = True
 
@@ -417,7 +427,9 @@ class SwarmWorld:
     def _move(self, actions: np.ndarray) -> None:
         """Apply one displacement per drone, rejecting moves that collide.
 
-        Structures are checked first, per drone. Drone-to-drone contact is then
+        Structures are checked first, per drone; with ``wall_sliding`` a move
+        that hits one keeps whatever part of it is still possible (see
+        :meth:`_slide`), and ``blocked`` still flags it. Drone-to-drone contact is then
         resolved for the whole swarm at once: any moving drone whose path comes
         closer than two radii to another drone's path is stopped, and the check
         repeats until no conflict is left. Stopping a drone never creates a new
@@ -426,13 +438,15 @@ class SwarmWorld:
         in place.
         """
         start = self.positions.copy()
-        target = np.clip(start + actions * self.config.step_scale, self.map.low, self.map.high)
+        deltas = actions * self.config.step_scale
+        target = np.clip(start + deltas, self.map.low, self.map.high)
 
         blocked = np.array(
             [self.map.path_collides(start[i], target[i]) for i in range(self.n_drones)],
             dtype=bool,
         )
-        target[blocked] = start[blocked]
+        for i in np.nonzero(blocked)[0]:
+            target[i] = self._slide(start[i], deltas[i]) if self.config.wall_sliding else start[i]
 
         drone_blocked = np.zeros(self.n_drones, dtype=bool)
         clearance = 2.0 * self.config.drone_radius
@@ -450,6 +464,31 @@ class SwarmWorld:
         self.drone_blocked = drone_blocked
         self.velocities = target - start
         self.positions = target
+
+    # Components of a blocked move to try keeping, in order of preference.
+    _SLIDES = (
+        (1.0, 0.0, 1.0),  # along y's wall: keep x and altitude
+        (0.0, 1.0, 1.0),  # along x's wall: keep y and altitude
+        (1.0, 1.0, 0.0),  # keep the horizontal move, drop the climb or dive
+        (0.0, 0.0, 1.0),  # only climb or descend
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+    )
+
+    def _slide(self, start: np.ndarray, delta: np.ndarray) -> np.ndarray:
+        """Longest collision-free part of a blocked move, or ``start``.
+
+        Candidates drop one or two axes of the move; the one that still moves
+        the drone farthest wins, ties going to the order in ``_SLIDES``.
+        """
+        best = start
+        best_length = 0.0
+        for mask in self._SLIDES:
+            candidate = np.clip(start + delta * mask, self.map.low, self.map.high)
+            length = float(np.linalg.norm(candidate - start))
+            if length > best_length + 1e-9 and not self.map.path_collides(start, candidate):
+                best, best_length = candidate, length
+        return best.copy()
 
     def _sense(self, record_reward: bool) -> None:
         """Let every camera look down, and score what it saw.
@@ -478,7 +517,6 @@ class SwarmWorld:
                 self.discovered[i, cols, rows] = True
 
         if record_reward:
-            terms["territory_idleness"] = self._territory_staleness()
             self.reward_terms.update(terms)
 
     def _score_sightings(self, seen: list[tuple[np.ndarray, np.ndarray]]) -> dict[str, np.ndarray]:
@@ -494,7 +532,10 @@ class SwarmWorld:
                 np.add.at(watchers, (cols, rows), 1.0)
                 np.add.at(discoverers, (cols, rows), unseen[cols, rows].astype(np.float64))
 
-        terms = {name: np.zeros(n) for name in ("exploration", "territory", "intrusion", "coverage")}
+        terms = {
+            name: np.zeros(n)
+            for name in ("exploration", "territory", "territory_patrol", "intrusion", "coverage")
+        }
         intruded_total = 0
         seen_total = 0
 
@@ -508,8 +549,16 @@ class SwarmWorld:
                 )
 
             cell_owner = owner[cols, rows]
+            mine = cell_owner == i
             intruded = (cell_owner >= 0) & (cell_owner != i)
-            terms["territory"][i] = float(np.count_nonzero(cell_owner == i)) / self.cells_per_scan
+            terms["territory"][i] = float(np.count_nonzero(mine)) / self.cells_per_scan
+            # Idleness has just been aged by one tick, so a cell watched without
+            # a break reads 1. Only staleness beyond that counts; otherwise a
+            # hovering drone would be paid for "refreshing" what it never left.
+            stale_for = grid.idleness[cols[mine], rows[mine]] - 1.0
+            terms["territory_patrol"][i] = (
+                float(np.sum(np.maximum(stale_for, 0.0))) / self.cells_per_scan
+            )
             terms["intrusion"][i] = float(np.count_nonzero(intruded)) / self.cells_per_scan
             terms["coverage"][i] = (
                 float(np.sum(grid.idleness[cols, rows] / watchers[cols, rows])) / self.cells_per_scan
@@ -520,17 +569,6 @@ class SwarmWorld:
 
         self.intrusion_rate = intruded_total / seen_total if seen_total else 0.0
         return terms
-
-    def _territory_staleness(self) -> np.ndarray:
-        """Mean normalised idleness of each drone's own cells (``1`` if none)."""
-        owner = self.owner_map()
-        idleness = self.coverage.normalized_idleness
-        staleness = np.ones(self.n_drones)
-        for i in range(self.n_drones):
-            mine = owner == i
-            if mine.any():
-                staleness[i] = float(idleness[mine].mean())
-        return staleness
 
     def _communicate(self) -> None:
         """One round of the gossip protocol.
@@ -607,7 +645,7 @@ class SwarmWorld:
             w.exploration * terms["exploration"]
             + w.territory * terms["territory"]
             - w.intrusion * terms["intrusion"]
-            - w.territory_idleness * terms["territory_idleness"]
+            + w.territory_patrol * terms["territory_patrol"]
             + w.coverage * terms["coverage"]
             - w.collision * terms["collision"]
             - w.drone_collision * terms["drone_collision"]
