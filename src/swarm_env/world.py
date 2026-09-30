@@ -1,41 +1,21 @@
-"""The 3D swarm world: drones, movement, communication and the patrol reward.
+"""The simulation itself: drones, movement, sensing, radio and reward.
 
-This is the simulation proper — no Gymnasium, no Stable-Baselines3. The RL
-wrappers in :mod:`swarm_env.env` and :mod:`swarm_env.vec_env` only translate
-between this world and the learning libraries.
+Nothing in here knows about Gymnasium or Stable-Baselines3; ``env.py`` and
+``vec_env.py`` wrap this class for the learning libraries.
 
-Semantics kept from the Elixir Swarm Simulator:
+What is kept from the Elixir simulator: positions are clamped to the map,
+structures block movement, drones only talk to drones in range, and when two
+reports disagree the newer one wins (``CommunicationRelay`` + ``KnowledgeStore``).
 
-* a move is rejected outright when it would collide — the drone stays where it
-  is, exactly like ``RandomWalk`` exhausting its attempts;
-* positions are clamped to the map bounds rather than wrapped;
-* drones only exchange information with drones in range, the role of
-  ``CommunicationRelay``, and merging keeps the fresher value, the rule of
-  ``KnowledgeStore``.
+What changed, and can be switched back through ``SwarmConfig``:
 
-Deliberate extensions over the Elixir point agents:
+* drones are spheres (``drone_radius``) and cannot touch each other;
+* a move into a wall slides along it instead of being cancelled (``wall_sliding``);
+* the radio relays tables hop by hop (``comm_radius``, ``communication``);
+* roof heights are redrawn every episode (``random_building_heights``);
+* one tick advances the whole swarm at once, instead of one timer per process.
 
-* **Drones are spheres** of radius ``drone_radius``. Two drones may not come
-  closer than two radii at any moment of a tick, so moves are checked along
-  their whole path, not only at the end point. Because of this the swarm can no
-  longer spawn stacked on one point; it starts in a tight formation around the
-  map's spawn point. Walls still collide with the drone's centre, as in Elixir.
-* **Communication is a gossip protocol.** Every drone keeps a table with the
-  last known position and territory of every other drone, plus the age of that
-  information. Drones within ``comm_radius`` swap tables each tick, keeping the
-  fresher entry, so news travels hop by hop across the swarm and a drone knows
-  roughly where everyone is even out of direct range.
-* **Roof heights are drawn at random** on every reset (``building_height_range``),
-  so a policy cannot memorise one skyline. Infinite walls stay infinite.
-* **The reward is territorial.** Discovering ground nobody has seen pays, which
-  drives an initial exploration of the whole map. After that, the pay comes from
-  re-observing ground a drone already *owns* — ground it has watched more than
-  anyone else lately — while watching another drone's ground is penalised. The
-  expected behaviour is explore first, then settle: each drone keeps to its own
-  sub-zone and the swarm partitions the map.
-* One ``tick`` advances everything synchronously, where the Elixir version runs
-  every process on its own 30 ms timer; that is what makes the environment
-  reproducible for RL.
+The reward is described in ``RewardWeights``.
 """
 
 from __future__ import annotations
@@ -67,36 +47,28 @@ REWARD_TERMS = (
 
 @dataclass(frozen=True)
 class RewardWeights:
-    """Weights of the reward terms.
+    """Weights of the reward terms (see ``SwarmWorld._score_sightings``).
 
-    Every sensing term is normalised so that ``1`` means "one tick doing this as
-    well as a drone possibly can", which keeps the weights comparable.
+    The camera terms are scaled so that 1.0 means "the best a drone can do in
+    one tick", which keeps the weights comparable with each other.
 
     Attributes:
-        exploration: pay for observing ground nobody in the swarm has seen yet;
-            ``1`` is a drone sweeping unseen ground at full speed. It drives the
-            first phase and fades away once the map is known.
-        territory: pay for re-observing ground the drone owns; ``1`` is its
-            whole camera footprint on its own ground. This is what rewards
-            "visiting what is already visited" and makes drones settle.
-        intrusion: penalty for observing ground another drone owns; ``1`` is the
-            whole footprint on someone else's ground. It is what splits the map
-            into separate sub-zones instead of letting drones pile up.
-        territory_patrol: pay for refreshing the drone's own ground, in
-            proportion to how long each cell had gone unobserved. A drone that
-            hovers earns nothing from it — what it sees never goes stale — while
-            one that sweeps its sub-zone earns more the larger the zone it keeps.
-            This is what keeps settled drones moving through their zone, and
-            growing it into ground nobody watches, instead of freezing.
-        coverage: the previous, whole-map patrol reward — pay for refreshing
-            stale ground wherever it is. Off by default; kept for comparison.
-        collision: penalty on a tick whose move was stopped by a structure.
-        drone_collision: penalty on a tick whose move was stopped by another
-            drone.
-        step: constant per-tick penalty.
-        altitude_energy: penalty proportional to normalised altitude.
-        global_idleness: penalty proportional to the swarm-wide mean normalised
-            idleness, shared by every drone.
+        exploration: seeing cells nobody in the swarm has seen yet. Large at the
+            start, zero once the whole map is known.
+        territory: seeing cells the drone owns.
+        intrusion: penalty for seeing cells another drone owns. This is what
+            splits the map into separate zones.
+        territory_patrol: seeing own cells, weighted by how long they had gone
+            unwatched. Hovering earns nothing here, so settled drones keep
+            moving through their zone.
+        coverage: the original reward (refresh stale cells anywhere on the map).
+            Off by default, kept to compare against.
+        collision: penalty when a move hits a structure.
+        drone_collision: penalty when a move is stopped by another drone.
+        step: constant penalty per tick.
+        altitude_energy: penalty proportional to altitude.
+        global_idleness: penalty proportional to the mean idleness of the whole
+            map, shared by every drone.
     """
 
     exploration: float = 1.0
@@ -123,43 +95,34 @@ class SwarmConfig:
             default matches the ``@step_size`` of the Elixir ``HeatmapWalk``.
         max_vertical_step: largest altitude change per tick; defaults to
             ``max_step``.
-        drone_radius: radius of each drone's sphere. ``0`` turns drones back
-            into Elixir-style points that can overlap.
-        comm_radius: range of the radio. Drones closer than this exchange their
-            tables every tick. The Elixir simulator uses ``50``
-            (``:detection_radius``); the larger default here lets news cross a
-            map in a few hops.
+        drone_radius: radius of each drone. 0 gives Elixir-style points.
+        comm_radius: radio range. The Elixir simulator uses 50; 150 lets news
+            cross a map in a few hops.
         cell_size: side of a ground coverage cell; the default matches the
             ``@cell_size`` of ``HeatmapWalk``.
-        max_idleness: idleness cap, in ticks; also the age at which an entry of
-            the communication table counts as fully stale.
+        max_idleness: idleness cap in ticks. Also used to normalise the age of
+            radio news in the observation.
         max_ticks: episode length; a patrol never terminates, it truncates.
         sensor: downward camera model shared by every drone.
         rewards: reward term weights.
-        familiarity_decay: per-tick decay of how familiar a drone is with each
-            cell. Ownership fades where a drone stops looking, so territories
-            can move. ``0.995`` is a half-life of about 140 ticks.
+        familiarity_decay: per-tick decay of each drone's familiarity with a
+            cell. 0.995 is a half-life of about 140 ticks, so a zone is lost if
+            it is not revisited.
         claim_threshold: familiarity needed to own a cell.
-        random_building_heights: draw every finite roof at random on reset.
-        building_height_range: ``(low, high)`` range for those roofs. The
-            default straddles the top of the scanning band (120): some roofs
-            can be overflown while scanning, others cannot.
-        spawn_spacing: distance between neighbouring slots of the spawn
-            formation; defaults to three drone radii. ``0`` spawns every drone
-            on the spawn point, as Elixir does, and needs ``drone_radius=0``.
-        spawn_jitter: radius of a uniform perturbation added to each slot.
-        wall_sliding: when a move would hit a structure, keep the part of it
-            that is still possible — slide along the wall, or only climb —
-            instead of cancelling the whole move. Without it a drone pushing
-            into a wall sees the same state tick after tick, and a
-            deterministic policy repeats the same blocked move forever.
-            ``False`` restores the Elixir rule of rejecting the move outright.
-            The collision penalty applies either way.
-        communication: whether drones exchange anything at all. Without it a
-            drone only knows its own position and what its own camera saw.
-        local_belief: when ``True`` (default) each drone observes only what it
-            knows; when ``False`` it reads the true state of the whole world —
-            an ablation that breaks the simulator's local-information rule.
+        random_building_heights: redraw every finite roof on each reset.
+        building_height_range: range for those roofs. The default straddles the
+            top of the camera band (120), so some roofs can be flown over while
+            scanning and others cannot.
+        spawn_spacing: distance between spawn slots, three radii by default.
+            0 puts every drone on the spawn point (needs ``drone_radius=0``).
+        spawn_jitter: random offset added to each spawn slot.
+        wall_sliding: on a wall hit, keep the part of the move that is still
+            free. Without it a stuck drone sees the same state every tick and a
+            deterministic policy repeats the blocked move forever. The collision
+            penalty applies either way.
+        communication: turn the radio off entirely.
+        local_belief: if False, every drone observes the true state of the
+            world instead of what it knows. Only useful as an ablation.
     """
 
     map: str | MapParams = "city"
@@ -231,20 +194,18 @@ class SwarmConfig:
 
 
 class SwarmWorld:
-    """A patrol scenario: ``n_drones`` flying over one map, tick by tick.
+    """``n_drones`` drones flying over one map.
 
-    State worth knowing about when reading or testing the world:
+    Main arrays (``n`` = number of drones, grids are ``(cols, rows)``):
 
-    * ``positions``, ``velocities`` — ``(n, 3)``; ``blocked`` and
-      ``drone_blocked`` flag moves stopped by a structure or by another drone.
-    * ``familiarity`` — ``(n, cols, rows)``, the ground truth of how much each
-      drone has watched each cell lately. The owner of a cell is the drone with
-      the highest familiarity above ``claim_threshold``.
-    * ``belief``, ``discovered`` — ``(n, cols, rows)``, what each drone believes
-      about idleness and about which cells the swarm has already seen.
-    * ``known_positions``, ``known_age``, ``known_familiarity`` — drone ``i``'s
-      communication table: where it believes drone ``j`` is, how old that news
-      is, and its copy of ``j``'s familiarity. Row ``i`` of drone ``i`` is exact.
+    * ``positions``, ``velocities``: ``(n, 3)``. ``blocked`` / ``drone_blocked``
+      flag moves stopped by a structure / by another drone.
+    * ``familiarity``: ``(n, cols, rows)``, how much each drone has watched each
+      cell lately. It decides who owns what (see ``owner_map``).
+    * ``belief``, ``discovered``: what each drone thinks about idleness and about
+      which cells the swarm has already seen.
+    * ``known_positions``, ``known_age``, ``known_familiarity``: the radio table.
+      Entry ``[i, j]`` is what drone ``i`` knows about drone ``j``.
     """
 
     def __init__(self, config: SwarmConfig | None = None) -> None:
@@ -316,8 +277,7 @@ class SwarmWorld:
         self.reward_terms = {name: np.zeros(self.n_drones) for name in REWARD_TERMS}
         self.intrusion_rate = 0.0
 
-        # Before the first decision the swarm looks at the ground below it and
-        # exchanges a first round of messages.
+        # Look down and exchange messages once before the first action.
         self._sense(record_reward=False)
         self._communicate()
 
@@ -425,17 +385,12 @@ class SwarmWorld:
         return self._combine_rewards(), self.metrics()
 
     def _move(self, actions: np.ndarray) -> None:
-        """Apply one displacement per drone, rejecting moves that collide.
+        """Move every drone one tick, handling walls first and then each other.
 
-        Structures are checked first, per drone; with ``wall_sliding`` a move
-        that hits one keeps whatever part of it is still possible (see
-        :meth:`_slide`), and ``blocked`` still flags it. Drone-to-drone contact is then
-        resolved for the whole swarm at once: any moving drone whose path comes
-        closer than two radii to another drone's path is stopped, and the check
-        repeats until no conflict is left. Stopping a drone never creates a new
-        overlap, because every drone's position at the start of the tick is
-        clear of the others, so the loop always ends — at worst with everyone
-        in place.
+        Drone contacts are resolved for the whole swarm at once: any moving
+        drone whose path gets closer than two radii to another path is stopped,
+        and the check repeats. Stopping a drone can't create a new overlap
+        (start positions are always clear), so the loop terminates.
         """
         start = self.positions.copy()
         deltas = actions * self.config.step_scale
@@ -465,22 +420,18 @@ class SwarmWorld:
         self.velocities = target - start
         self.positions = target
 
-    # Components of a blocked move to try keeping, in order of preference.
+    # Axes of a blocked move to keep, tried in this order.
     _SLIDES = (
-        (1.0, 0.0, 1.0),  # along y's wall: keep x and altitude
-        (0.0, 1.0, 1.0),  # along x's wall: keep y and altitude
-        (1.0, 1.0, 0.0),  # keep the horizontal move, drop the climb or dive
-        (0.0, 0.0, 1.0),  # only climb or descend
+        (1.0, 0.0, 1.0),
+        (0.0, 1.0, 1.0),
+        (1.0, 1.0, 0.0),
+        (0.0, 0.0, 1.0),
         (1.0, 0.0, 0.0),
         (0.0, 1.0, 0.0),
     )
 
     def _slide(self, start: np.ndarray, delta: np.ndarray) -> np.ndarray:
-        """Longest collision-free part of a blocked move, or ``start``.
-
-        Candidates drop one or two axes of the move; the one that still moves
-        the drone farthest wins, ties going to the order in ``_SLIDES``.
-        """
+        """Longest collision-free version of a blocked move (or stay put)."""
         best = start
         best_length = 0.0
         for mask in self._SLIDES:
@@ -491,12 +442,10 @@ class SwarmWorld:
         return best.copy()
 
     def _sense(self, record_reward: bool) -> None:
-        """Let every camera look down, and score what it saw.
+        """Every camera looks down; update the grid, familiarity and beliefs.
 
-        Scores are computed against the state *before* this tick's sightings:
-        a cell is "new" if nobody had seen it, and "owned" by whoever owned it
-        at the start of the tick. Cells discovered by several drones at once
-        split the exploration credit.
+        Rewards are scored before the update, so "new" and "owned" refer to the
+        state at the start of the tick.
         """
         grid = self.coverage
         sensor = self.config.sensor
@@ -520,6 +469,8 @@ class SwarmWorld:
             self.reward_terms.update(terms)
 
     def _score_sightings(self, seen: list[tuple[np.ndarray, np.ndarray]]) -> dict[str, np.ndarray]:
+        """Camera reward terms for each drone. New cells seen by several drones
+        at once split the exploration credit between them."""
         grid = self.coverage
         n = self.n_drones
         owner = self.owner_map()
@@ -552,9 +503,8 @@ class SwarmWorld:
             mine = cell_owner == i
             intruded = (cell_owner >= 0) & (cell_owner != i)
             terms["territory"][i] = float(np.count_nonzero(mine)) / self.cells_per_scan
-            # Idleness has just been aged by one tick, so a cell watched without
-            # a break reads 1. Only staleness beyond that counts; otherwise a
-            # hovering drone would be paid for "refreshing" what it never left.
+            # The grid was aged before sensing, so a cell watched every tick reads
+            # 1 here. Subtract it or hovering would earn patrol reward.
             stale_for = grid.idleness[cols[mine], rows[mine]] - 1.0
             terms["territory_patrol"][i] = (
                 float(np.sum(np.maximum(stale_for, 0.0))) / self.cells_per_scan
@@ -571,20 +521,19 @@ class SwarmWorld:
         return terms
 
     def _communicate(self) -> None:
-        """One round of the gossip protocol.
+        """One round of radio messages.
 
-        Each drone refreshes its own entry, every other entry ages by a tick,
-        and drones in radio range merge tables: for every drone ``j`` they keep
-        whichever report about ``j`` is freshest, carrying its position and its
-        territory together, and they merge their maps of idleness and of
-        explored ground. Merging reads a snapshot, so within one tick news moves
-        a single hop — the same rule the Elixir relay follows.
+        Every entry ages one tick and each drone refreshes its own row. Drones in
+        range then merge tables, keeping the freshest report about each drone
+        (position and territory travel together), and merge their idleness and
+        explored-cell maps. Merging reads a copy taken before the round, so news
+        moves one hop per tick.
         """
         n = self.n_drones
         me = np.arange(n)
 
         self.known_age += 1.0
-        # Copies of other drones' territory fade exactly like the real thing.
+        # Copies of other drones' familiarity decay at the same rate as the original.
         self.known_familiarity *= self.config.familiarity_decay
         self.known_age[me, me] = 0.0
         self.known_positions[me, me] = self.positions
@@ -657,11 +606,11 @@ class SwarmWorld:
     # --- Territory --------------------------------------------------------
 
     def owner_map(self, familiarity: np.ndarray | None = None) -> np.ndarray:
-        """Owner of every cell (drone index, or ``-1`` for nobody).
+        """Owner of every cell: the drone with the highest familiarity, if it
+        reaches ``claim_threshold``, otherwise -1.
 
-        A cell belongs to the drone that has watched it most lately, provided
-        that familiarity reaches ``claim_threshold``. Defaults to the ground
-        truth; pass a drone's ``known_familiarity`` to get its point of view.
+        Pass ``known_familiarity[i]`` to get drone ``i``'s point of view instead
+        of the real one.
         """
         familiarity = self.familiarity if familiarity is None else familiarity
         strongest = familiarity.max(axis=0)
@@ -705,7 +654,7 @@ class SwarmWorld:
             "mean_neighbors": float(np.mean([n.size for n in self.neighbors])),
         }
 
-    # --- What a drone knows (observations read these) ----------------------
+    # --- What each drone knows (read by observations.py) --------------------
 
     def idleness_field(self, drone_index: int) -> np.ndarray:
         """Idleness the drone believes in, normalised to ``[0, 1]``."""
@@ -738,18 +687,3 @@ class SwarmWorld:
 
         others = (np.arange(self.n_drones) != drone_index) & np.isfinite(ages)
         return np.nonzero(others)[0], positions[others], ages[others]
-
-    def snapshot(self) -> dict[str, Any]:
-        """Full world state, for rendering and debugging."""
-        return {
-            "tick": self.tick_count,
-            "map": self.map,
-            "positions": self.positions.copy(),
-            "velocities": self.velocities.copy(),
-            "blocked": self.blocked.copy(),
-            "drone_blocked": self.drone_blocked.copy(),
-            "idleness": self.coverage.normalized_idleness.copy(),
-            "patrollable": self.coverage.patrollable.copy(),
-            "owner": self.owner_map(),
-            "neighbors": [n.copy() for n in self.neighbors],
-        }

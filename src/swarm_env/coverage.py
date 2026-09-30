@@ -1,25 +1,13 @@
-"""Ground coverage and idleness bookkeeping for the patrol task.
+"""Ground grid, idleness and the camera model.
 
-The map is discretised into square ground cells — the same idea as the
-``@cell_size`` grid used by ``Simulator.Algorithms.HeatmapWalk``, which is the
-Elixir simulator's own coverage-seeking algorithm and therefore the natural
-baseline for this task.
+The map is split into square cells, like the ``@cell_size`` grid of the Elixir
+``HeatmapWalk``. Each cell's *idleness* counts the ticks since a drone last saw
+it: +1 per tick, back to 0 when seen.
 
-Each cell carries an **idleness**: how many ticks have passed since a drone last
-observed it. Idleness grows by one every tick and drops to zero when observed,
-so a good patrol keeps the whole idleness field low.
-
-Sensing is what makes altitude matter. Every drone carries a downward-facing
-camera with a fixed field of view, so the ground disc it sees has radius
-
-    r(z) = z * tan(fov / 2)
-
-which grows with altitude — but the image only resolves usable detail while the
-drone stays inside the altitude band ``[min_scan_altitude, max_scan_altitude]``.
-Climbing therefore widens the sweep up to a point, and climbing over a building
-to avoid it costs coverage while the drone is above the band. A cell is also
-skipped when the drone flies below the roof of a structure standing over it,
-since the camera cannot see through a roof.
+Each drone has a downward camera. From altitude ``z`` it sees a disc of radius
+``z * tan(fov / 2)``, but only inside the band ``[min_scan_altitude,
+max_scan_altitude]``, so flying higher helps only up to a point. The camera also
+can't see cells under a roof that is at or above the drone.
 """
 
 from __future__ import annotations
@@ -35,15 +23,13 @@ from swarm_env.maps.base import MapParams
 
 @dataclass(frozen=True)
 class SensorSpec:
-    """Downward camera model shared by every drone.
+    """Downward camera, the same for every drone.
 
     Attributes:
-        fov_deg: full field of view of the camera, in degrees.
-        min_scan_altitude: below this altitude the footprint is too small and
-            motion blur too strong for the sweep to count.
-        max_scan_altitude: above this altitude the ground sampling distance is
-            too coarse for the sweep to count.
-        max_sensor_radius: hard cap on the ground radius, in map units.
+        fov_deg: full field of view, in degrees.
+        min_scan_altitude, max_scan_altitude: altitude band where the image is
+            usable. Outside it the drone sees nothing.
+        max_sensor_radius: cap on the ground radius.
     """
 
     fov_deg: float = 90.0
@@ -56,30 +42,29 @@ class SensorSpec:
         return math.tan(math.radians(self.fov_deg) / 2.0)
 
     def radius(self, altitude: float) -> float:
-        """Ground radius seen from ``altitude`` (``0`` outside the usable band)."""
+        """Ground radius seen from ``altitude``; 0 outside the band."""
         if altitude < self.min_scan_altitude or altitude > self.max_scan_altitude:
             return 0.0
         return min(altitude * self.tan_half_fov, self.max_sensor_radius)
 
     @property
     def best_radius(self) -> float:
-        """Largest ground radius the sensor can ever achieve."""
+        """Largest ground radius the camera can reach."""
         return min(self.max_scan_altitude * self.tan_half_fov, self.max_sensor_radius)
 
     @property
     def best_altitude(self) -> float:
-        """Altitude that achieves :attr:`best_radius` (the optimum to learn)."""
+        """Altitude at which :attr:`best_radius` is reached."""
         if self.max_sensor_radius < self.max_scan_altitude * self.tan_half_fov:
             return self.max_sensor_radius / self.tan_half_fov
         return self.max_scan_altitude
 
 
 class CoverageGrid:
-    """Idleness field over the patrollable ground cells of a map.
+    """Idleness of every ground cell of a map.
 
-    Grid indices follow the Elixir convention ``(col, row)``: ``col`` walks along
-    ``x`` and ``row`` along ``y``, so every array here has shape
-    ``(n_cols, n_rows)``. Use ``.T`` when rendering with an image convention.
+    Indexed ``(col, row)`` like in Elixir: ``col`` follows x, ``row`` follows y,
+    so arrays are ``(n_cols, n_rows)`` (transpose them to draw as an image).
     """
 
     def __init__(
@@ -112,13 +97,13 @@ class CoverageGrid:
     # --- Setup ------------------------------------------------------------
 
     def set_map(self, map_params: MapParams) -> None:
-        """Rebind to a map with the same footprint but, e.g., new roof heights."""
+        """Switch to a map with the same size (e.g. new roof heights)."""
         if (map_params.width, map_params.height) != (self.map.width, self.map.height):
             raise ValueError("set_map needs a map with the same width and height")
 
         self.map = map_params
         self.obstacle_height = self._rasterize_obstacle_heights()
-        # A cell whose ground is inside a building holds nothing to patrol.
+        # Cells under a building have nothing to patrol.
         self.patrollable = self.obstacle_height <= 0.0
         self.n_patrollable = int(self.patrollable.sum())
         self.idleness[~self.patrollable] = 0.0
@@ -147,7 +132,7 @@ class CoverageGrid:
         return heights
 
     def reset(self) -> None:
-        """Start a fresh patrol: nothing is stale and nothing has been visited."""
+        """Everything fresh, nothing visited."""
         self.idleness.fill(0.0)
         self.idleness[~self.patrollable] = 0.0
         self.visit_count.fill(0)
@@ -166,11 +151,10 @@ class CoverageGrid:
         return col, row
 
     def visible_cells(self, position: np.ndarray, sensor: SensorSpec) -> tuple[np.ndarray, np.ndarray]:
-        """Cells observed from ``position``, as ``(cols, rows)`` index arrays.
+        """``(cols, rows)`` of the cells a camera at ``position`` sees.
 
-        A cell is observed when it is patrollable, lies inside the ground disc
-        seen from the drone's altitude, and is not covered by a roof standing at
-        or above that altitude.
+        A cell is seen if it is patrollable, inside the camera disc, and not
+        under a roof at or above the drone.
         """
         x, y, z = float(position[0]), float(position[1]), float(position[2])
         radius = sensor.radius(z)
@@ -207,7 +191,7 @@ class CoverageGrid:
 
     @property
     def normalized_idleness(self) -> np.ndarray:
-        """Idleness scaled to ``[0, 1]``; non-patrollable cells read ``0``."""
+        """Idleness scaled to [0, 1]."""
         return self.idleness / self.max_idleness
 
     def mean_idleness(self) -> float:
@@ -217,13 +201,13 @@ class CoverageGrid:
         return float(self.idleness[self.patrollable].mean())
 
     def max_idleness_now(self) -> float:
-        """Worst idleness over patrollable cells, in ticks."""
+        """Highest idleness over patrollable cells, in ticks."""
         if self.n_patrollable == 0:
             return 0.0
         return float(self.idleness[self.patrollable].max())
 
     def coverage_fraction(self) -> float:
-        """Fraction of patrollable cells observed at least once this episode."""
+        """Share of patrollable cells seen at least once this episode."""
         if self.n_patrollable == 0:
             return 1.0
         seen = (self.visit_count > 0) & self.patrollable
@@ -234,5 +218,5 @@ class CoverageGrid:
         return sensor.best_radius / self.cell_size
 
     def cells_per_scan(self, sensor: SensorSpec) -> float:
-        """Cells in a full-radius sweep — used to normalise the coverage reward."""
+        """Cells inside a full camera disc; used to scale the camera rewards."""
         return max(1.0, math.pi * (self.best_radius_in_cells(sensor) ** 2))

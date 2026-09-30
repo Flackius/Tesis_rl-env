@@ -1,20 +1,15 @@
-"""Drive a whole swarm with either a classical baseline or a trained model.
-
-Evaluation and visualisation both need "something that picks an action for
-every drone". An *actor* hides whether that is one of the baselines ported from
-the Elixir simulator or a PPO policy, so scripts can treat them alike::
+"""A common interface to fly the whole swarm with a baseline or a trained model.
 
     actor = make_actor(world, "heatmap_walk", seed=0)
-    actor = make_actor(world, "ppo", model_path="runs/.../model.zip")
+    actor = make_actor(world, "ppo", model_path="runs/<run>/model.zip")
 
     world.reset(seed=0)
     actor.reset(seed=0)
     while not world.truncated:
         world.step(actor(world))
 
-This module also round-trips a :class:`SwarmConfig` through the ``config.json``
-that ``scripts/train_ppo.py`` writes next to every model, so a trained policy
-can be replayed in the scenario it was trained on.
+Also saves and loads the ``config.json`` that ``train_ppo.py`` writes next to
+each model, so a model can be replayed in the scenario it was trained on.
 """
 
 from __future__ import annotations

@@ -1,24 +1,14 @@
-"""The seven maps of the Elixir Swarm Simulator, lifted into 3D.
+"""The seven maps of the Elixir simulator, with a ceiling and roof heights added.
 
-Footprints (``width``, ``height``, ``spawn_point`` and every polygon) are copied
-verbatim from ``lib/simulator/maps/impl/*.ex`` so that a run projected onto the
-ground plane is directly comparable with the original simulator. What is new
-here is the vertical dimension:
-
-* ``ceiling`` — how high drones may fly on this map.
-* ``height`` per structure — the roof of each building. Outdoor maps use finite
-  roofs, so a drone can climb over an obstacle instead of going around it.
-  ``indoor_rooms`` keeps infinite walls: indoors there is nothing to fly over.
-
-Structure heights are the only free parameters introduced by the 3D port; they
-are declared as module constants so thesis experiments can vary them.
+Sizes, spawn points and polygons are copied from ``lib/simulator/maps/impl/*.ex``
+(``tests/test_maps.py`` checks this). The heights below are the nominal ones,
+used when ``SwarmConfig.random_building_heights`` is off; by default every
+finite roof is redrawn each episode. ``indoor_rooms`` keeps infinite walls.
 """
 
 from __future__ import annotations
 
 from swarm_env.maps.base import INFINITE_HEIGHT, MapParams, Structure
-
-# --- Altitude parameters of the 3D port ------------------------------------
 
 OUTDOOR_CEILING = 300.0
 INDOOR_CEILING = 60.0
@@ -27,8 +17,7 @@ CITY_BLOCK_HEIGHT = 90.0
 SQUARE_OBSTACLE_HEIGHT = 120.0
 MAZE_WALL_HEIGHT = 200.0
 
-# Scattered islands vary in height on purpose: some are climbable at low cost,
-# others are nearly as tall as the ceiling.
+# Mixed on purpose: some islands are easy to fly over, some nearly reach the ceiling.
 ISLAND_HEIGHTS = {
     1: 40.0,
     2: 60.0,
@@ -166,8 +155,8 @@ def maze_corridors_map() -> MapParams:
 def indoor_rooms_map() -> MapParams:
     """1200x600 floor plan: ten rooms off a central hallway.
 
-    Walls are ``INFINITE_HEIGHT`` — indoors the ceiling is the roof, so altitude
-    only changes what the downward sensor sees, never where the drone can go.
+    Walls are infinite, so altitude changes what the camera sees but never
+    where a drone can go.
     """
     room_w = 200
     door_w = 40

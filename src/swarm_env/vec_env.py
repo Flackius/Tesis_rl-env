@@ -1,22 +1,13 @@
-"""Stable-Baselines3 vectorised environment: one drone per sub-environment.
+"""SB3 vectorised env where each drone is one sub-environment.
 
-Every drone of the swarm is presented to PPO as a separate environment, but all
-of them live in a **single shared world**. One tick of the world advances every
-drone at once, so the policy is trained with parameter sharing: one network,
-``n_drones`` streams of experience, each with its own local observation and its
-own reward.
+All drones live in the same world and one tick moves them all. PPO sees
+``n_drones`` parallel environments and trains one shared network on all of them,
+each drone with its own observation and reward. This keeps the swarm size out of
+the network shape (a policy trained with 4 drones can fly 10), and the exported
+model maps one drone's observation to that drone's action, which is what a
+per-agent algorithm in Elixir needs.
 
-Why this shape:
-
-* it matches the Elixir simulator, where each ``PointAgent`` runs the same
-  algorithm on purely local information;
-* the swarm size is a scenario parameter, not part of the network shape, so a
-  policy trained with four drones can fly with ten;
-* the exported ONNX graph maps one local observation to one drone's action,
-  which is exactly what Ortex needs to run a drone inside the Elixir simulator.
-
-Episodes never terminate, they truncate at ``max_ticks``; the whole swarm
-resets together, as one shared world.
+Episodes only end by time limit, and the whole world resets at once.
 """
 
 from __future__ import annotations
@@ -184,14 +175,3 @@ class SwarmPatrolVecEnv(VecEnv):
         """Current patrol metrics of the shared world."""
         return self.world.metrics()
 
-
-def make_swarm_vec_env(
-    config: SwarmConfig | None = None,
-    observation_spec: ObservationSpec | None = None,
-    seed: int | None = None,
-    **overrides: Any,
-) -> SwarmPatrolVecEnv:
-    """Build the training environment. Thin wrapper kept for symmetry with SB3."""
-    return SwarmPatrolVecEnv(
-        config=config, observation_spec=observation_spec, seed=seed, **overrides
-    )

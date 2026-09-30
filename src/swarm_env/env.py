@@ -1,13 +1,8 @@
-"""Gymnasium environment for one drone of the swarm.
+"""Gymnasium env that controls one drone (index 0) of the swarm.
 
-``SwarmPatrolEnv`` exposes a single drone (index 0) through the standard
-Gymnasium API, while the rest of the swarm flies a classical baseline policy.
-It is the right entry point for debugging, for API compliance checks, and for
-the "one learner against a classical swarm" comparison.
-
-Training uses :class:`swarm_env.vec_env.SwarmPatrolVecEnv` instead, where every
-drone is a sub-environment of a single shared world and one policy is learned
-for all of them.
+The other drones fly a baseline policy. Handy for debugging, for Gymnasium's
+env checker, and for testing one learner inside a classical swarm. Training
+uses ``vec_env.SwarmPatrolVecEnv`` instead.
 """
 
 from __future__ import annotations

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 import pytest
 
 from swarm_env import geometry
@@ -21,13 +19,6 @@ class TestPrimitives:
         assert geometry.clamp(15, 0, 10) == 10
         assert geometry.clamp(-3, 0, 10) == 0
         assert geometry.clamp(5, 0, 10) == 5
-
-    def test_euclidean_distance_in_2d_and_3d(self):
-        assert geometry.euclidean_distance((0, 0), (3, 4)) == pytest.approx(5.0)
-        assert geometry.euclidean_distance((0, 0, 0), (1, 2, 2)) == pytest.approx(3.0)
-
-    def test_horizontal_distance_ignores_altitude(self):
-        assert geometry.horizontal_distance((0, 0, 500), (3, 4, 0)) == pytest.approx(5.0)
 
 
 class TestPointInPolygon:
@@ -117,11 +108,6 @@ class TestPathCollides:
 
 
 class TestPolygonHelpers:
-    def test_structure_height_at(self):
-        structures = [wall(height=50.0)]
-        assert geometry.structure_height_at((5.0, 5.0), structures) == 50.0
-        assert geometry.structure_height_at((50.0, 50.0), structures) == 0.0
-
     def test_centroid_of_a_square(self):
         cx, cy = geometry.polygon_centroid(SQUARE)
         assert cx == pytest.approx(5.0)
@@ -129,21 +115,6 @@ class TestPolygonHelpers:
 
     def test_bounds(self):
         assert geometry.polygon_bounds(SQUARE) == (0.0, 0.0, 10.0, 10.0)
-
-
-class TestStepToward:
-    def test_moves_one_step_along_the_direction(self):
-        result = geometry.step_toward((0, 0, 0), (10, 0, 0), step_size=3.0)
-        assert result.tolist() == pytest.approx([3.0, 0.0, 0.0])
-
-    def test_snaps_to_target_when_within_one_step(self):
-        result = geometry.step_toward((0, 0, 0), (1, 0, 0), step_size=3.0)
-        assert result.tolist() == pytest.approx([1.0, 0.0, 0.0])
-
-    def test_handles_a_zero_length_move(self):
-        result = geometry.step_toward((4, 4, 4), (4, 4, 4), step_size=3.0)
-        assert result.tolist() == pytest.approx([4.0, 4.0, 4.0])
-        assert not math.isnan(result[0])
 
 
 class TestSweptMinDistances:

@@ -1,23 +1,16 @@
-"""Local observations for a single drone.
+"""What one drone observes each tick.
 
-The Elixir simulator is strict about this: *"an algorithm must never reach
-outside this state for information — the drone only knows what it has locally
-and what the environment tells it"*. The observation built here respects that
-rule. A drone sees:
+Only local information goes in, following the Elixir rule that an algorithm
+works with its own state and what the environment tells it:
 
-* its own position, velocity and camera state, and whether its last move was
-  stopped by a structure or by another drone — without that, a drone pushed
-  against a wall looks exactly like one hovering on purpose;
-* egocentric windows of what it **believes** about the ground around it —
-  which cells the swarm has not explored yet, which cells are its own
-  territory, which belong to someone else, and how stale each cell is — built
-  from its own camera plus whatever it has heard over the radio;
-* an egocentric window of obstacle heights, i.e. the local skyline;
-* the other drones it has news of, nearest first, from its communication table:
-  where they were last heard to be and how old that news is.
+* own position, velocity, camera state, and whether the last move was blocked;
+* 7x7 windows around the drone of what it *believes* about the ground: cells
+  not explored yet, its own cells, other drones' cells, idleness, and building
+  heights. Beliefs come from its own camera plus what it heard over the radio;
+* the nearest drones in its radio table, with how old that news is.
 
-Everything is packed into one flat, normalised ``float32`` vector so the policy
-stays a plain MLP that exports to ONNX in one piece for Ortex.
+Everything goes into one flat float32 vector, so the policy is a plain MLP and
+exports to ONNX as a single graph.
 """
 
 from __future__ import annotations

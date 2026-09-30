@@ -1,13 +1,9 @@
-"""Train a shared patrol policy with PPO.
+"""Train the shared drone policy with PPO.
 
-Every drone of the swarm is a sub-environment of one shared world, so a single
-network is trained on ``n_drones`` streams of local experience. The result is a
-policy that maps *one* drone's local observation to *one* drone's action, which
-is what gets exported to ONNX for Ortex.
+Each drone is one sub-environment of the same world, so one network learns from
+all of them. The trained model maps one drone's observation to its action.
 
-Usage::
-
-    python scripts/train_ppo.py --map city --n-drones 4 --timesteps 500000
+    python scripts/train_ppo.py --map city --n-drones 4 --timesteps 600000
     tensorboard --logdir runs/
 """
 
@@ -15,8 +11,7 @@ from __future__ import annotations
 
 import os
 
-# Before numpy loads: avoids an OpenMP clash with torch on Windows/Anaconda.
-# See the note at the top of swarm_env/__init__.py.
+# Must run before numpy is imported (see swarm_env/__init__.py).
 os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
 
 import argparse
@@ -109,15 +104,12 @@ def build_config(args: argparse.Namespace) -> SwarmConfig:
 
 
 def tensorboard_dir(run_dir: Path) -> str | None:
-    """TensorBoard log directory, or ``None`` when TensorBoard is not installed.
-
-    SB3 raises rather than degrading, and TensorBoard is only an optional extra,
-    so a run should not die for want of a log viewer.
-    """
+    """Where to write TensorBoard logs, or None if TensorBoard isn't installed
+    (SB3 would raise instead of just skipping the logs)."""
     try:
         import tensorboard  # noqa: F401
     except ImportError:
-        print("tensorboard is not installed — logging to stdout only "
+        print("tensorboard is not installed, logging to stdout only "
               "(pip install tensorboard to enable it)")
         return None
     return str(run_dir / "tb")

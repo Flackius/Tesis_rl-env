@@ -1,24 +1,15 @@
-"""Renderer for a :class:`~swarm_env.world.SwarmWorld`.
+"""Matplotlib views of a :class:`~swarm_env.world.SwarmWorld`.
 
-Three linked views of the same tick:
+* Top-down: each cell painted with its owner's colour (black = unexplored,
+  grey = nobody's), or the idleness heat map with ``top_view="idleness"``.
+  Also buildings, drone bodies, camera discs and radio links.
+* 3D: buildings at this episode's heights, drones at their altitude with a line
+  to the ground, and the top of the camera band as a dashed outline.
+* Metrics: explored and claimed share of the map, and mean speed.
 
-* **top-down** — by default the *territory map*: every cell painted in the
-  colour of the drone that owns it, unexplored ground in black and explored but
-  unclaimed ground in light grey. This is where the swarm splitting the map into
-  sub-zones becomes visible. The alternative ``top_view="idleness"`` shows how
-  stale each cell is instead. Both views draw building footprints, each drone's
-  body at true scale, its camera footprint, and the radio links between drones;
-* **3D** — buildings at this episode's roof heights and drones at their real
-  altitude, each with a drop line to the ground, and the top of the scanning
-  band outlined around the map;
-* **metrics** — explored and claimed share of the map, and the swarm's mean
-  speed: exploration shows as speed with a rising explored curve, settling as
-  the speed dropping once the map is known.
-
-Artists are created once and updated in place, so the same renderer can drive a
-live window, record a GIF, or back ``env.render()``. When a reset draws new roof
-heights, the buildings are redrawn. Matplotlib is an optional dependency: import
-this module only when something actually renders.
+Artists are created once and updated every frame, so the same object serves a
+live window, a GIF, or ``env.render()``. Buildings are redrawn when a reset
+changes the roof heights. Matplotlib is only imported when rendering.
 """
 
 from __future__ import annotations
@@ -250,7 +241,7 @@ class TopDownView:
         grid = world.coverage
         n = world.n_drones
         index = world.owner_map().copy()
-        index[(index < 0)] = n + 1  # explored, nobody's
+        index[index < 0] = n + 1  # explored, nobody's
         index[grid.visit_count == 0] = n  # unexplored
         index[~grid.patrollable] = n + 2  # under a building
         return self.palette[index].transpose(1, 0, 2)  # (col, row) -> (row, col)

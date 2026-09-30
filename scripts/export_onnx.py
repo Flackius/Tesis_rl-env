@@ -1,26 +1,22 @@
-"""Export a trained PPO policy to ONNX for inference from Elixir via Ortex.
+"""Export a trained policy to ONNX, to run it from Elixir with Ortex.
 
-The exported graph is the deterministic actor only — one drone's local
-observation in, one drone's action out. No critic, no sampling, no Python:
+Only the deterministic actor is exported: one drone's observation in, one
+drone's action out.
 
-    input   observation  float32[batch, obs_size]   values in [-1, 1]
-    output  action       float32[batch, 3]          values in [-1, 1]
+    input   observation  float32[batch, obs_size]   in [-1, 1]
+    output  action       float32[batch, 3]          in [-1, 1]
 
-The action is the normalised velocity command; the Elixir side multiplies it by
-the step size to get a displacement, exactly as
-:meth:`swarm_env.world.SwarmWorld.step` does.
+The action is a normalised velocity; multiply it by the step size to get the
+displacement, as ``SwarmWorld.step`` does.
 
-Usage::
-
-    python scripts/export_onnx.py --model runs/ppo_city_4drones_seed0/model.zip
+    python scripts/export_onnx.py --model runs/<run>/model.zip
 """
 
 from __future__ import annotations
 
 import os
 
-# Before numpy loads: avoids an OpenMP clash with torch on Windows/Anaconda.
-# See the note at the top of swarm_env/__init__.py.
+# Must run before numpy is imported (see swarm_env/__init__.py).
 os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
 
 import argparse
@@ -73,9 +69,8 @@ def export(model_path: Path, output_path: Path, opset: int) -> tuple[int, int]:
         dynamic_axes={"observation": {0: "batch"}, "action": {0: "batch"}},
         opset_version=opset,
         do_constant_folding=True,
-        # The TorchScript exporter is pinned deliberately: the newer
-        # torch.export path needs onnxscript, and this one already reproduces
-        # Stable-Baselines3 to ~1e-7 (checked by `verify` below).
+        # The newer dynamo exporter needs onnxscript; this one already matches
+        # SB3 to ~1e-7 (see verify below).
         dynamo=False,
     )
     return obs_size, action_size

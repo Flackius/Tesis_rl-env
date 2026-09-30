@@ -1,34 +1,26 @@
-"""Watch the swarm patrol — live in a window, or recorded to a GIF.
+"""Watch the swarm fly, in a window or saved as a GIF.
 
-The window shows three linked views of the same tick: the top-down idleness map,
-the 3D scene (drag to rotate it), and mean idleness / coverage over the episode.
-Episodes play back to back until the window is closed, and each finished
-episode prints a one-line summary to the terminal.
+The window has three panels: the territory map from above, a 3D view you can
+rotate with the mouse, and explored / claimed / speed curves. Episodes run one
+after another until you close the window, and each one prints a summary line.
 
-Usage::
-
-    python scripts/watch.py                                        # heatmap_walk on city
+    python scripts/watch.py                                   # heatmap_walk on city
     python scripts/watch.py --policy aim_random_walk --map scattered_islands --n-drones 6
-    python scripts/watch.py --model runs/smoke_test/model.zip      # a trained policy
-    python scripts/watch.py --model runs/smoke_test/model.zip --save ppo_city.gif
+    python scripts/watch.py --model runs/<run>/model.zip      # a trained policy
+    python scripts/watch.py --model runs/<run>/model.zip --save out.gif
 
-Keys in the live window:
+Keys: space pauses, up/down change the speed, n skips to the next episode.
 
-    space       pause / resume
-    up / down   faster / slower (ticks advanced per frame)
-    n           skip to the next episode
-
-With ``--model``, the scenario the model was trained on (``config.json`` next to
-it) is reused; ``--map``, ``--n-drones`` and ``--ticks`` still override it, which
-is how to see whether a policy transfers to a map it never trained on.
+With --model, the scenario saved next to the model (config.json) is reused;
+--map, --n-drones and --ticks override it, e.g. to try the policy on a map it
+was not trained on.
 """
 
 from __future__ import annotations
 
 import os
 
-# Before numpy loads: avoids an OpenMP clash with torch on Windows/Anaconda.
-# See the note at the top of swarm_env/__init__.py.
+# Must run before numpy is imported (see swarm_env/__init__.py).
 os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
 
 import argparse

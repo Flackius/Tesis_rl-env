@@ -1,14 +1,9 @@
-"""Map definitions for the 3D swarm environment.
+"""Map data, following ``Simulator.Maps.MapParams`` from the Elixir simulator.
 
-Ported from ``Simulator.Maps.MapParams`` in the Elixir Swarm Simulator and
-extended with altitude:
-
-* ``width`` / ``height`` keep their Elixir meaning — the ``x`` and ``y`` extent
-  of the map in simulator units (pixels in the original web view).
-* ``ceiling`` is the new ``z`` extent: the maximum altitude a drone may reach.
-* every :class:`Structure` is a prism extruded from the ground (``z = 0``) up to
-  its own ``height``. A structure with ``height = inf`` blocks at every
-  altitude, which reproduces the original 2D behaviour exactly.
+``width`` and ``height`` keep their Elixir meaning (x and y size of the map);
+``ceiling`` is the new z limit. Each :class:`Structure` is a polygon extruded
+from the ground to its ``height``; ``inf`` blocks at every altitude, which is
+the original 2D behaviour.
 """
 
 from __future__ import annotations
@@ -22,13 +17,12 @@ import numpy as np
 from swarm_env import geometry
 from swarm_env.geometry import Point2D
 
-# Structures that reach this high are treated as blocking every altitude.
 INFINITE_HEIGHT = math.inf
 
 
 @dataclass(frozen=True)
 class Structure:
-    """A building/wall: a 2D polygon extruded from the ground to ``height``."""
+    """A building or wall: a polygon extruded from the ground to ``height``."""
 
     id: int
     points: tuple[Point2D, ...]
@@ -42,7 +36,7 @@ class Structure:
 
     @property
     def bounds(self) -> tuple[float, float, float, float]:
-        """Axis-aligned footprint as ``(min_x, min_y, max_x, max_y)``."""
+        """``(min_x, min_y, max_x, max_y)`` of the footprint."""
         return geometry.polygon_bounds(self.points)
 
     @property
@@ -52,17 +46,16 @@ class Structure:
 
 @dataclass(frozen=True)
 class MapParams:
-    """Spatial definition of a simulation map.
+    """One simulation map.
 
     Attributes:
-        name: registry key of the map.
-        width: extent along ``x``.
-        height: extent along ``y`` (kept from the Elixir naming).
-        ceiling: maximum altitude along ``z``.
-        spawn_point: shared spawn position ``(x, y, z)`` for every drone,
-            matching the Elixir simulator where all agents start together.
-        structures: extruded obstacles.
-        min_altitude: lowest altitude a drone may fly at (``0`` = ground level).
+        name: registry key.
+        width, height: size along x and y (Elixir naming).
+        ceiling: maximum altitude.
+        spawn_point: ``(x, y, z)`` where the swarm starts. In Elixir every agent
+            spawns exactly here; here it is the centre of the spawn formation.
+        structures: obstacles.
+        min_altitude: lowest allowed altitude.
     """
 
     name: str
@@ -88,8 +81,6 @@ class MapParams:
         if self.min_altitude > self.ceiling:
             raise ValueError("min_altitude cannot exceed ceiling")
 
-    # --- Geometry helpers -------------------------------------------------
-
     @property
     def low(self) -> np.ndarray:
         """Lower corner of the flyable box."""
@@ -106,7 +97,7 @@ class MapParams:
         return self.high - self.low
 
     def clamp_position(self, position: Sequence[float]) -> np.ndarray:
-        """Clamp a position into the flyable box, as the Elixir sim does in 2D."""
+        """Clamp into the flyable box, like the Elixir simulator does in 2D."""
         return np.clip(
             np.asarray(position, dtype=np.float64), self.low, self.high
         )
@@ -128,10 +119,6 @@ class MapParams:
             self.structures,
         )
 
-    def ground_obstacle_height(self, x: float, y: float) -> float:
-        """Tallest roof above ``(x, y)``; ``0`` where the ground is open."""
-        return geometry.structure_height_at((float(x), float(y)), self.structures)
-
     def random_open_point(
         self,
         rng: np.random.Generator,
@@ -139,13 +126,10 @@ class MapParams:
         max_attempts: int = 50,
         altitude: float | None = None,
     ) -> np.ndarray:
-        """Sample a random position that is not inside a structure.
+        """Random position outside every structure (``Geometry.random_open_point/3``).
 
-        Mirrors ``Geometry.random_open_point/3``: after ``max_attempts`` failed
-        draws it gives up and returns ``fallback`` (the map centre by default).
-
-        When ``altitude`` is given every draw uses it; otherwise the altitude is
-        sampled uniformly in ``[min_altitude, ceiling]``.
+        Gives up after ``max_attempts`` and returns ``fallback`` (the map centre
+        by default). Altitude is random unless ``altitude`` is given.
         """
         if fallback is None:
             fallback = (self.width / 2.0, self.height / 2.0, self.ceiling / 2.0)
@@ -170,7 +154,7 @@ class MapParams:
         return self.clamp_position(fallback)
 
     def with_heights(self, heights: Sequence[float]) -> "MapParams":
-        """Same map with new roof heights, one per structure, in order."""
+        """Copy of the map with new roof heights, one per structure."""
         if len(heights) != len(self.structures):
             raise ValueError(
                 f"expected {len(self.structures)} heights, got {len(heights)}"
@@ -180,8 +164,6 @@ class MapParams:
             for structure, height in zip(self.structures, heights)
         )
         return replace(self, structures=structures)
-
-    # --- Introspection ----------------------------------------------------
 
     @property
     def has_finite_structures(self) -> bool:

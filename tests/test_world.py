@@ -545,16 +545,12 @@ class TestReward:
         assert total_reward("hover") < 0.0 < total_reward("aim_random_walk")
 
     def test_once_the_map_is_known_sweeping_your_zone_pays_most(self):
-        """The ordering the settled phase exists to create.
+        """From the same explored map, with one drone per quadrant: sweeping
+        around your post beats freezing, which beats roaming the whole map.
 
-        From the same explored world, with one drone per quadrant, three ways
-        to spend the next 400 ticks: freeze in place, sweep a small area around
-        one's post, or keep roaming the whole map. Freezing earns no patrol pay
-        and roaming keeps intruding; sweeping one's own sub-zone must beat both.
-
-        The drones are spread out first because where a scripted explorer
-        happens to stop is arbitrary: if two drones stop on top of each other,
-        any strategy that stays put is rightly penalised for the overlap.
+        Drones are placed by hand because where a scripted explorer happens to
+        stop is arbitrary, and two drones stopping together would penalise any
+        stay-put strategy for the overlap.
         """
         import copy
 

@@ -1,35 +1,22 @@
-"""3D Gymnasium environment for drone swarm patrol.
-
-Replicates the semantics of FLAGlab's Elixir Swarm Simulator — point agents,
-parameterizable maps, local-information-only algorithms — with altitude as a
-third coordinate, and turns it into a patrol task for PPO.
-
-Quick start::
+"""3D drone swarm patrol environment, based on FLAGlab's Elixir Swarm Simulator.
 
     import gymnasium as gym
-    import swarm_env  # registers the environment ids
+    import swarm_env  # registers "SwarmPatrol3D-v0"
 
     env = gym.make("SwarmPatrol3D-v0", map="city", n_drones=4)
 
-For training, use the vectorised form where every drone is a sub-environment of
-one shared world::
-
-    from swarm_env.vec_env import SwarmPatrolVecEnv
-
-    venv = SwarmPatrolVecEnv(map="city", n_drones=4)
+For training use ``swarm_env.vec_env.SwarmPatrolVecEnv``, where every drone is a
+sub-environment of the same world.
 """
 
 from __future__ import annotations
 
 import os
 
-# On Windows, Anaconda's MKL-linked numpy and the PyTorch wheel each bring their
-# own OpenMP runtime (libomp.dll / libiomp5md.dll). If torch loads first and a
-# later BLAS call wakes MKL's threads — matplotlib's 3D projection is enough —
-# the process aborts with "OMP: Error #15". Pinning MKL to its sequential layer
-# avoids loading the second runtime at all; the arrays here are far too small
-# for BLAS threading to matter. MKL reads this when numpy is first imported, so
-# it only helps if nothing imported numpy before this package.
+# Windows + Anaconda: numpy (MKL) and torch ship different OpenMP runtimes, and
+# loading both aborts with "OMP: Error #15". Keeping MKL single-threaded avoids
+# the second one; our arrays are too small for threading to matter. It only
+# works if numpy has not been imported yet, so scripts set it too.
 os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
 
 from typing import Any  # noqa: E402
@@ -46,8 +33,7 @@ __version__ = "0.1.0"
 
 ENV_ID = "SwarmPatrol3D-v0"
 
-# The environment truncates itself at ``SwarmConfig.max_ticks``, so no
-# TimeLimit wrapper is layered on top.
+# The env truncates itself at SwarmConfig.max_ticks, so no TimeLimit wrapper.
 register(
     id=ENV_ID,
     entry_point="swarm_env.env:SwarmPatrolEnv",
@@ -58,7 +44,7 @@ register(
 
 def __getattr__(name: str) -> Any:
     """Expose the SB3 vectorised env lazily, so SB3 stays an optional extra."""
-    if name in {"SwarmPatrolVecEnv", "make_swarm_vec_env"}:
+    if name == "SwarmPatrolVecEnv":
         from swarm_env import vec_env
 
         return getattr(vec_env, name)
@@ -80,5 +66,4 @@ __all__ = [
     "SwarmWorld",
     "available_maps",
     "get_map",
-    "make_swarm_vec_env",
 ]

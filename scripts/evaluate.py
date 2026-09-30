@@ -1,29 +1,25 @@
-"""Compare a trained policy against the classical baselines on the patrol task.
+"""Compare a trained policy with the baselines, on the same map and seeds.
 
-Runs each policy for a number of episodes on the same map, with the same seeds,
-and reports the metrics that matter for a territorial patrol:
+Columns:
 
-* **explored** - share of patrollable ground the swarm has seen at least once;
-* **claimed** - share owned by some drone at the end of the episode;
-* **late intrusion** - over the last quarter of the episode, the share of what
-  drones see that belongs to another drone (low = clean sub-zones);
-* **late speed** - mean speed over the last quarter (low = the swarm settled);
-* **mean idleness** - average ticks since each cell was last observed;
-* **drone coll.** / **blocked** - share of moves stopped by a drone / building.
-
-Usage::
+* explored: share of the map seen at least once;
+* claimed: share owned by some drone at the end;
+* late intrusion: in the last quarter of the episode, share of what drones see
+  that belongs to another drone (low means clean zones);
+* late speed: mean speed in the last quarter;
+* mean idleness: average ticks since each cell was last seen;
+* drone coll. / blocked: share of moves stopped by a drone / a building.
 
     python scripts/evaluate.py --map city --n-drones 4
-    python scripts/evaluate.py --model runs/ppo_city_4drones_seed0/model.zip
-    python scripts/evaluate.py --model runs/.../model.zip --render out/frames
+    python scripts/evaluate.py --model runs/<run>/model.zip
+    python scripts/evaluate.py --model runs/<run>/model.zip --render out/frames
 """
 
 from __future__ import annotations
 
 import os
 
-# Before numpy loads: avoids an OpenMP clash with torch on Windows/Anaconda.
-# See the note at the top of swarm_env/__init__.py.
+# Must run before numpy is imported (see swarm_env/__init__.py).
 os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
 
 import argparse
@@ -83,7 +79,7 @@ def run_episode(
             on_step(world)
 
     ticks = world.config.max_ticks
-    # The last quarter of the episode is where a territorial swarm has settled.
+    # By the last quarter of an episode the swarm should have settled.
     late = slice(-max(1, ticks // 4), None)
     return {
         "coverage_fraction": world.coverage.coverage_fraction(),
@@ -200,7 +196,7 @@ def make_frame_writer(world: SwarmWorld, directory: Path, every: int):
         if w.tick_count % every != 0:
             return
         renderer.draw("rgb_array")
-        # The renderer reuses one figure across frames, so it is not closed here.
+        # The figure is reused for every frame, so don't close it here.
         renderer.figure.savefig(directory / f"frame_{state['saved']:05d}.png", dpi=90)
         state["saved"] += 1
 

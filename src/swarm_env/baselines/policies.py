@@ -1,24 +1,17 @@
-"""Classical swarm policies, ported from the Elixir simulator's algorithms.
+"""Classical policies, ported from the Elixir simulator's algorithms.
 
-These are the reference points a trained PPO policy has to beat, and they also
-drive the non-learning drones of :class:`~swarm_env.env.SwarmPatrolEnv`.
+They are the baselines the trained policy is compared against, and they fly the
+other drones in :class:`~swarm_env.env.SwarmPatrolEnv`. Each one mirrors a module
+in ``lib/simulator/algorithms/impl/``, with three adjustments for 3D:
 
-Each policy is the 3D counterpart of one module under
-``lib/simulator/algorithms/impl/``. Two rules are shared by all of them:
+* they only use what an Elixir algorithm can use: own position, the map,
+  neighbours and own memory;
+* they fly at the best camera altitude and solve the rest in the plane;
+* when another drone blocks them they pick a new target, as they already do
+  for walls. Elixir agents are points and never block each other, so without
+  this two drones heading at each other would stay stuck.
 
-* they read only what an Elixir algorithm may read — their own position, the
-  static map, their neighbours and their own knowledge store;
-* they hold the altitude that maximises sensor coverage
-  (:attr:`~swarm_env.coverage.SensorSpec.best_altitude`), which is the natural
-  3D reading of a 2D algorithm: keep the camera at its best working height and
-  solve the patrol in the plane;
-* a move stopped by another drone is handled like a move stopped by a wall:
-  the target-seeking policies pick a new target. The Elixir algorithms never
-  needed this because their agents are points; without it, two drones heading
-  for each other would push against each other forever.
-
-Policies emit **normalised** actions in ``[-1, 1]^3``, the same interface the
-learned policy uses, so the two are directly comparable.
+Actions are normalised to ``[-1, 1]^3``, the same format as the learned policy.
 """
 
 from __future__ import annotations
@@ -64,7 +57,7 @@ class BaselinePolicy(ABC):
     def _horizontal_target_delta(
         self, world: SwarmWorld, position: np.ndarray, target: np.ndarray
     ) -> np.ndarray:
-        """Displacement of one step toward ``target``, altitude handled apart."""
+        """One horizontal step toward ``target``, plus the altitude correction."""
         delta = np.zeros(3, dtype=np.float64)
         planar = target[:2] - position[:2]
         distance = float(np.linalg.norm(planar))
@@ -76,7 +69,7 @@ class BaselinePolicy(ABC):
 
 
 class StaticPolicy(BaselinePolicy):
-    """Never moves — the port of ``Simulator.Algorithms.Static``."""
+    """Never moves. Port of ``Simulator.Algorithms.Static``."""
 
     name = "static"
 
@@ -85,10 +78,9 @@ class StaticPolicy(BaselinePolicy):
 
 
 class HoverPolicy(BaselinePolicy):
-    """Holds position but climbs to the best scanning altitude.
+    """Stays in place and only climbs to the best camera altitude.
 
-    Not part of the Elixir simulator; useful as a floor for the patrol reward,
-    since a hovering swarm still refreshes the ground beneath it.
+    Not in the Elixir simulator. Useful as a "does nothing" reference.
     """
 
     name = "hover"
@@ -104,10 +96,9 @@ class HoverPolicy(BaselinePolicy):
 
 
 class RandomWalkPolicy(BaselinePolicy):
-    """Random step each tick, retried until it does not collide.
+    """Random step each tick, retried up to 10 times if it would hit a wall.
 
-    Port of ``Simulator.Algorithms.RandomWalk``, including its ``@max_attempts``
-    of 10 and its fallback of standing still when every attempt is blocked.
+    Port of ``Simulator.Algorithms.RandomWalk``; stays still if every try fails.
     """
 
     name = "random_walk"
@@ -138,7 +129,7 @@ class RandomWalkPolicy(BaselinePolicy):
 
 
 class AimRandomWalkPolicy(BaselinePolicy):
-    """Walks toward a random open point, repicking on arrival or collision.
+    """Flies to a random point, and picks a new one on arrival or when blocked.
 
     Port of ``Simulator.Algorithms.AimRandomWalk``.
     """
@@ -187,13 +178,11 @@ class AimRandomWalkPolicy(BaselinePolicy):
 
 
 class HeatmapWalkPolicy(BaselinePolicy):
-    """Heads for the stalest cell it knows about — the patrol baseline.
+    """Flies to the stalest cell it knows about within ``search_radius``.
 
-    Port of ``Simulator.Algorithms.HeatmapWalk``, rebuilt on top of the
-    environment's idleness field: instead of the Elixir rolling window of the
-    last 200 visited positions, the drone reads its own belief map (its sweeps
-    merged with whatever neighbours shared), and aims at a random point inside
-    the stalest cell within ``search_radius``.
+    Port of ``Simulator.Algorithms.HeatmapWalk``. The Elixir version remembers
+    the last 200 visited positions; this one reads the drone's idleness belief
+    (own sightings plus what neighbours shared), which holds the same idea.
     """
 
     name = "heatmap_walk"

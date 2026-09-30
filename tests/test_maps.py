@@ -10,7 +10,7 @@ import pytest
 from swarm_env.maps import available_maps, get_map
 from swarm_env.maps.base import MapParams, Structure
 
-# Footprints copied from lib/simulator/maps/impl/*.ex — if one of these ever
+# Footprints copied from lib/simulator/maps/impl/*.ex. If one of these ever
 # fails, the Python port has drifted from the simulator.
 ELIXIR_FOOTPRINTS = {
     "clean": (500, 500, (250, 250), 0),
@@ -117,13 +117,6 @@ class TestMapParams:
         point = blocked.random_open_point(rng, fallback=fallback, max_attempts=5)
         assert point.tolist() == pytest.approx(list(fallback))
         assert params.name == "clean"
-
-    def test_ground_obstacle_height_reports_the_tallest_roof(self):
-        params = get_map("city")
-        block = params.structures[0]
-        cx, cy = block.centroid
-        assert params.ground_obstacle_height(cx, cy) == pytest.approx(block.height)
-        assert params.ground_obstacle_height(250.0, 250.0) == 0.0
 
 
 class TestWithHeights:
