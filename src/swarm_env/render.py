@@ -2,7 +2,8 @@
 
 * Top-down: each cell painted with its owner's colour (black = unexplored,
   grey = nobody's), or the idleness heat map with ``top_view="idleness"``.
-  Also buildings, drone bodies, camera discs and radio links.
+  Also buildings, drone bodies, camera discs and radio links, and with
+  anomalies on, the walkers and the base station (see ``WalkerMarks``).
 * 3D: buildings at this episode's heights, drones at their altitude with a line
   to the ground, and the top of the camera band as a dashed outline.
 * Metrics: explored and claimed share of the map, and mean speed.
@@ -24,6 +25,10 @@ TOP_VIEWS = ("territory", "idleness")
 _UNEXPLORED = (0.07, 0.07, 0.09, 1.0)
 _UNCLAIMED = (0.86, 0.86, 0.86, 1.0)
 _NOT_PATROLLABLE = (0.35, 0.35, 0.35, 1.0)
+_AUTHORIZED = "tab:green"
+_UNREPORTED = "darkorange"
+_REPORTED = "red"
+_EMPTY = np.empty((0, 2))
 
 
 def drone_colors(n_drones: int) -> np.ndarray:
@@ -80,6 +85,8 @@ class WorldRenderer:
         self.layout = layout
         self.title = title
 
+        # Room for the extra title lines about anomalies.
+        headroom = 0.06 if world.anomalies is not None else 0.0
         if layout == "full":
             self.figure = plt.figure(figsize=figsize or (13.0, 7.4), dpi=dpi)
             grid = self.figure.add_gridspec(
@@ -88,12 +95,12 @@ class WorldRenderer:
             top_ax = self.figure.add_subplot(grid[0, 0])
             ax3d = self.figure.add_subplot(grid[0, 1], projection="3d")
             metrics_ax = self.figure.add_subplot(grid[1, :])
-            self.figure.subplots_adjust(left=0.05, right=0.93, top=0.91, bottom=0.08)
+            self.figure.subplots_adjust(left=0.05, right=0.93, top=0.91 - headroom, bottom=0.08)
         else:
             self.figure, top_ax = plt.subplots(figsize=figsize or (9.0, 5.6), dpi=dpi)
             ax3d = None
             metrics_ax = None
-            self.figure.subplots_adjust(left=0.07, right=0.95, top=0.88, bottom=0.09)
+            self.figure.subplots_adjust(left=0.07, right=0.95, top=0.88 - headroom, bottom=0.09)
 
         self.top = TopDownView(top_ax, world, mode=top_view)
         self.view3d = View3D(ax3d, world) if ax3d is not None else None
@@ -114,7 +121,7 @@ class WorldRenderer:
 
         m = self.world.metrics()
         prefix = f"{self.title}  |  " if self.title else ""
-        self._suptitle.set_text(
+        text = (
             f"{prefix}{self.world.map.name}  |  "
             f"tick {m['tick']}/{self.world.config.max_ticks}  |  "
             f"explored {m['coverage_fraction'] * 100:.0f}%  |  "
@@ -122,6 +129,13 @@ class WorldRenderer:
             f"intrusion {m['intrusion_rate'] * 100:.0f}%  |  "
             f"speed {m['mean_speed']:.1f}"
         )
+        if self.world.anomalies is not None:
+            text += (
+                f"\nintruders: {m['anomalies_arrived']} arrived, "
+                f"{m['anomalies_detected']} detected, {m['anomalies_reported']} reported, "
+                f"{m['watched_anomalies']}/{m['active_anomalies']} in view now"
+            )
+        self._suptitle.set_text(text)
 
     def draw(self, mode: str = "rgb_array") -> np.ndarray | None:
         """Update and render; returns an RGB array for ``"rgb_array"``."""
@@ -226,6 +240,14 @@ class TopDownView:
             for _ in range(world.n_drones)
         ]
 
+        self.walkers = None
+        if world.anomalies is not None:
+            self.walkers = WalkerMarks(ax, world)
+            title += (
+                "\nsquare = authorized  ·  o = intruder not seen yet  ·  "
+                "X = intruder seen (orange: base not told)  ·  line = its tracker"
+            )
+
         ax.set_xlim(0.0, map_params.width)
         ax.set_ylim(0.0, map_params.height)
         ax.set_aspect("equal")
@@ -291,6 +313,64 @@ class TopDownView:
             label.set_position((positions[i, 0] + dx, positions[i, 1] + dy))
             label.set_text(f"{i}:{positions[i, 2]:.0f}")
 
+        if self.walkers is not None:
+            self.walkers.update()
+
+
+class WalkerMarks:
+    """Walkers and the base station on the top-down view.
+
+    The dashed circle around the base is how far a drone flying at the best
+    camera altitude can be and still reach it. A solid line joins each
+    intruder to its tracker, in the tracker's colour, so handoffs show up as
+    the line jumping to another drone.
+    """
+
+    def __init__(self, ax, world: SwarmWorld) -> None:
+        from matplotlib.collections import LineCollection
+        from matplotlib.patches import Circle
+
+        self.world = world
+        self.colors = drone_colors(world.n_drones)
+        tracker = world.anomalies
+        base = tracker.base_position
+
+        drop = world.config.sensor.best_altitude - base[2]
+        reach = np.sqrt(max(tracker.base_range**2 - drop**2, 0.0))
+        ax.add_patch(Circle((base[0], base[1]), max(reach, 1e-6), fill=False,
+                            linestyle="--", linewidth=0.8, edgecolor="black", zorder=4))
+        ax.scatter([base[0]], [base[1]], marker="^", s=90, color="black", zorder=8)
+        ax.text(base[0], base[1] - 0.035 * world.map.height, "base", fontsize=7,
+                ha="center", va="top", zorder=8)
+
+        self.authorized = ax.scatter([], [], marker="s", s=22, color=_AUTHORIZED,
+                                     edgecolors="black", linewidths=0.5, zorder=7)
+        self.unseen = ax.scatter([], [], marker="o", s=34, facecolors="none",
+                                 edgecolors=_REPORTED, linewidths=1.1, zorder=7)
+        self.seen = ax.scatter([], [], marker="X", s=60, edgecolors="black",
+                               linewidths=0.5, zorder=8)
+        self.tracks = LineCollection([], linewidths=1.6, zorder=5)
+        ax.add_collection(self.tracks)
+
+    def update(self) -> None:
+        tracker = self.world.anomalies
+        active = tracker.active
+        intruder = active & tracker.anomalous
+        seen = intruder & (tracker.first_seen >= 0)
+
+        self.authorized.set_offsets(tracker.positions[active & ~tracker.anomalous])
+        self.unseen.set_offsets(tracker.positions[intruder & ~seen])
+        self.seen.set_offsets(tracker.positions[seen] if seen.any() else _EMPTY)
+        reported = tracker.reported_at[seen] >= 0
+        self.seen.set_facecolors([_REPORTED if flag else _UNREPORTED for flag in reported])
+
+        followed = np.nonzero(intruder & (tracker.tracker >= 0))[0]
+        drones = tracker.tracker[followed]
+        self.tracks.set_segments([
+            [self.world.positions[d, :2], tracker.positions[k]] for k, d in zip(followed, drones)
+        ])
+        self.tracks.set_color(self.colors[drones] if drones.size else "black")
+
 
 class View3D:
     """Buildings at their roof heights and drones at their altitude."""
@@ -335,6 +415,10 @@ class View3D:
             positions[:, 0], positions[:, 1], positions[:, 2], s=42,
             color=self.colors, depthshade=False, linewidths=0.9, zorder=4,
         )
+
+        self.walkers = None
+        if world.anomalies is not None:
+            self.walkers = ax.scatter([], [], [], s=14, depthshade=False, zorder=3)
 
         ax.set_xlim(0.0, width)
         ax.set_ylim(0.0, height)
@@ -409,6 +493,13 @@ class View3D:
 
         self.drones._offsets3d = (positions[:, 0], positions[:, 1], positions[:, 2])
         self.drones.set_edgecolor(_edge_colors(world))
+
+        if self.walkers is not None:
+            tracker = world.anomalies
+            ground = tracker.positions[tracker.active]
+            self.walkers._offsets3d = (ground[:, 0], ground[:, 1], np.zeros(len(ground)))
+            anomalous = tracker.anomalous[tracker.active]
+            self.walkers.set_color([_REPORTED if flag else _AUTHORIZED for flag in anomalous])
 
 
 class MetricsView:

@@ -13,6 +13,8 @@ What changed, and can be switched back through ``SwarmConfig``:
 * a move into a wall slides along it instead of being cancelled (``wall_sliding``);
 * the radio relays tables hop by hop (``comm_radius``, ``communication``);
 * roof heights are redrawn every episode (``random_building_heights``);
+* people and vehicles walk on the ground, and the ones without a registered
+  identifier are anomalies to find, follow and report (``anomalies``);
 * one tick advances the whole swarm at once, instead of one timer per process.
 
 The reward is described in ``RewardWeights``.
@@ -26,6 +28,7 @@ from typing import Any
 
 import numpy as np
 
+from swarm_env.anomalies import AnomalyConfig, AnomalyTracker
 from swarm_env.coverage import CoverageGrid, SensorSpec
 from swarm_env.geometry import swept_min_distances
 from swarm_env.maps import MapParams, get_map
@@ -42,6 +45,11 @@ REWARD_TERMS = (
     "drone_collision",
     "altitude",
     "global_idleness",
+    "anomaly_detection",
+    "anomaly_tracking",
+    "anomaly_keep",
+    "anomaly_release",
+    "anomaly_report",
 )
 
 
@@ -69,6 +77,16 @@ class RewardWeights:
         altitude_energy: penalty proportional to altitude.
         global_idleness: penalty proportional to the mean idleness of the whole
             map, shared by every drone.
+        anomaly_detection: one-off bonus for the first sighting of an anomaly.
+        anomaly_tracking: per tick, for each anomaly the drone keeps in view.
+        anomaly_keep: per tick, once, for a drone that keeps at least one of its
+            anomalies in view. With ``anomaly_tracking`` this pays for keeping
+            as many in view as possible, and most for not losing the last one:
+            when they split up, following one beats losing them all.
+        anomaly_release: penalty each time a drone drops an anomaly it had
+            lost for ``AnomalyConfig.release_after`` ticks.
+        anomaly_report: one-off bonus for delivering a new anomaly to the base.
+            Detection and report are split between the drones involved.
     """
 
     exploration: float = 1.0
@@ -81,6 +99,11 @@ class RewardWeights:
     step: float = 0.0
     altitude_energy: float = 0.0
     global_idleness: float = 0.0
+    anomaly_detection: float = 10.0
+    anomaly_tracking: float = 1.0
+    anomaly_keep: float = 1.0
+    anomaly_release: float = 2.0
+    anomaly_report: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -123,6 +146,7 @@ class SwarmConfig:
         communication: turn the radio off entirely.
         local_belief: if False, every drone observes the true state of the
             world instead of what it knows. Only useful as an ablation.
+        anomalies: ground traffic and intruder reporting; ``None`` turns it off.
     """
 
     map: str | MapParams = "city"
@@ -145,6 +169,7 @@ class SwarmConfig:
     wall_sliding: bool = True
     communication: bool = True
     local_belief: bool = True
+    anomalies: AnomalyConfig | None = field(default_factory=AnomalyConfig)
 
     def __post_init__(self) -> None:
         low, high = (float(v) for v in self.building_height_range)
@@ -243,6 +268,10 @@ class SwarmWorld:
         self.known_age = np.full((n, n), np.inf, dtype=np.float64)
         self.known_familiarity = np.zeros((n, n, *grid), dtype=np.float64)
 
+        self.anomalies: AnomalyTracker | None = None
+        if self.config.anomalies is not None:
+            self.anomalies = AnomalyTracker(self.config.anomalies, n, self.config.comm_radius)
+
         self.neighbors: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(n)]
         self.reward_terms: dict[str, np.ndarray] = {}
         self.intrusion_rate = 0.0
@@ -276,6 +305,8 @@ class SwarmWorld:
         self.known_familiarity.fill(0.0)
         self.reward_terms = {name: np.zeros(self.n_drones) for name in REWARD_TERMS}
         self.intrusion_rate = 0.0
+        if self.anomalies is not None:
+            self.anomalies.reset(self.map, self.rng, self.config.max_ticks)
 
         # Look down and exchange messages once before the first action.
         self._sense(record_reward=False)
@@ -373,6 +404,8 @@ class SwarmWorld:
         actions = np.clip(actions, -1.0, 1.0)
 
         self._move(actions)
+        if self.anomalies is not None:
+            self.anomalies.step(self.tick_count + 1)
         self.coverage.age()
         if self.config.local_belief:
             self.belief += 1.0
@@ -455,6 +488,12 @@ class SwarmWorld:
         if record_reward:
             terms = self._score_sightings(seen)
 
+        if self.anomalies is not None:
+            radii = np.array([sensor.radius(float(z)) for z in self.positions[:, 2]])
+            anomaly_terms = self.anomalies.sense(self.positions, radii, record_reward)
+            if record_reward:
+                terms.update(anomaly_terms)
+
         self.familiarity *= self.config.familiarity_decay
         for i, (cols, rows) in enumerate(seen):
             if cols.size == 0:
@@ -527,7 +566,8 @@ class SwarmWorld:
         range then merge tables, keeping the freshest report about each drone
         (position and territory travel together), and merge their idleness and
         explored-cell maps. Merging reads a copy taken before the round, so news
-        moves one hop per tick.
+        moves one hop per tick. Anomaly reports travel the same way and also go
+        to the base station (see ``anomalies.py``).
         """
         n = self.n_drones
         me = np.arange(n)
@@ -540,9 +580,16 @@ class SwarmWorld:
         self.known_familiarity[me, me] = self.familiarity
 
         self.neighbors = self._compute_neighbors()
-        if not self.config.communication or n == 1:
-            return
+        if self.config.communication and n > 1:
+            self._exchange_tables()
+        if self.anomalies is not None:
+            self.reward_terms["anomaly_report"] = self.anomalies.communicate(
+                self.neighbors, self.positions, self.config.communication
+            )
 
+    def _exchange_tables(self) -> None:
+        """Every drone merges what its neighbours knew at the start of the round."""
+        me = np.arange(self.n_drones)
         age = self.known_age.copy()
         positions = self.known_positions.copy()
         familiarity = self.known_familiarity.copy()
@@ -601,6 +648,11 @@ class SwarmWorld:
             - w.step
             - w.altitude_energy * terms["altitude"]
             - w.global_idleness * terms["global_idleness"]
+            + w.anomaly_detection * terms["anomaly_detection"]
+            + w.anomaly_tracking * terms["anomaly_tracking"]
+            + w.anomaly_keep * terms["anomaly_keep"]
+            - w.anomaly_release * terms["anomaly_release"]
+            + w.anomaly_report * terms["anomaly_report"]
         )
 
     # --- Territory --------------------------------------------------------
@@ -639,7 +691,7 @@ class SwarmWorld:
         else:
             min_separation = float("inf")
 
-        return {
+        metrics = {
             "tick": self.tick_count,
             "mean_idleness": grid.mean_idleness(),
             "max_idleness": grid.max_idleness_now(),
@@ -653,6 +705,9 @@ class SwarmWorld:
             "mean_altitude": float(self.positions[:, 2].mean()),
             "mean_neighbors": float(np.mean([n.size for n in self.neighbors])),
         }
+        if self.anomalies is not None:
+            metrics.update(self.anomalies.metrics())
+        return metrics
 
     # --- What each drone knows (read by observations.py) --------------------
 
@@ -687,3 +742,44 @@ class SwarmWorld:
 
         others = (np.arange(self.n_drones) != drone_index) & np.isfinite(ages)
         return np.nonzero(others)[0], positions[others], ages[others]
+
+    def known_anomalies(self, drone_index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """``(positions, ages, responsible)`` of the anomalies the drone knows about.
+
+        Positions are on the ground, ``(k, 2)``. ``responsible`` says whether
+        following that anomaly is this drone's job: it is the anomaly's tracker,
+        or nobody is tracking it and no other drone in the drone's radio table
+        is nearer to it.
+        """
+        tracker = self.anomalies
+        if tracker is None:
+            return np.empty((0, 2)), np.empty(0), np.empty(0, dtype=bool)
+
+        if self.config.local_belief:
+            ids, positions, ages = tracker.known(drone_index)
+        else:
+            ids = np.nonzero(tracker.active & tracker.anomalous)[0]
+            positions, ages = tracker.positions[ids], np.zeros(ids.size)
+
+        mine = np.linalg.norm(positions - self.positions[drone_index, :2], axis=1)
+        _, others, _ = self.known_drones(drone_index)
+        if others.size == 0 or positions.size == 0:
+            closest = np.ones(len(positions), dtype=bool)
+        else:
+            theirs = np.linalg.norm(positions[:, None, :] - others[None, :, :2], axis=-1)
+            closest = mine <= theirs.min(axis=1)
+
+        if not tracker.config.handoff:
+            return positions, ages, closest
+        assigned = tracker.tracker[ids]
+        return positions, ages, np.where(assigned >= 0, assigned == drone_index, closest)
+
+    def pending_report(self, drone_index: int) -> bool:
+        """Whether the drone holds anomaly news the base has not acknowledged."""
+        tracker = self.anomalies
+        if tracker is None:
+            return False
+        if self.config.local_belief:
+            return tracker.pending(drone_index)
+        unreported = tracker.active & (tracker.first_seen >= 0) & (tracker.reported_at < 0)
+        return bool(unreported.any())

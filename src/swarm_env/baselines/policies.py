@@ -262,12 +262,139 @@ class HeatmapWalkPolicy(BaselinePolicy):
         )
 
 
+class HeatmapRespondPolicy(HeatmapWalkPolicy):
+    """``heatmap_walk`` plus a scripted answer to anomalies.
+
+    A drone that is responsible for an anomaly (its tracker, or the closest
+    drone when nobody tracks it) flies over it and follows it; the others keep
+    patrolling. After a handoff the old tracker goes back to patrolling too.
+    When the drone is over the last known position and the anomaly is not
+    there any more, it gives up. Not in the Elixir simulator: it is the
+    hand-written reference for the response part of the task.
+    """
+
+    name = "heatmap_respond"
+    lost_after = 3.0
+
+    def act(self, world: SwarmWorld, indices: np.ndarray) -> np.ndarray:
+        actions = super().act(world, indices)
+        if world.anomalies is None:
+            return actions
+
+        for slot, i in enumerate(indices):
+            position = world.positions[i]
+            target = self._anomaly_target(world, int(i), position)
+            if target is None:
+                continue
+
+            delta = self._horizontal_target_delta(world, position, target)
+            candidate = np.clip(position + delta, world.map.low, world.map.high)
+            if not world.map.path_collides(position, candidate):
+                actions[slot] = self._to_action(world, delta)
+        return actions
+
+    def _anomaly_target(
+        self, world: SwarmWorld, drone_index: int, position: np.ndarray
+    ) -> np.ndarray | None:
+        """Nearest anomaly this drone should answer, at scanning altitude."""
+        positions, ages, responsible = world.known_anomalies(drone_index)
+        if ages.size == 0:
+            return None
+
+        distances = np.linalg.norm(positions - position[:2], axis=1)
+        camera = world.config.sensor.radius(float(position[2]))
+        # Looking at the spot and not seeing it: the anomaly has moved on or left.
+        lost = (distances <= 0.5 * camera) & (ages >= self.lost_after)
+        candidates = np.nonzero(responsible & ~lost)[0]
+        if candidates.size == 0:
+            return None
+
+        k = candidates[np.argmin(distances[candidates])]
+        return np.array(
+            [positions[k, 0], positions[k, 1], world.config.sensor.best_altitude],
+            dtype=np.float64,
+        )
+
+
+class HeatmapGroupPolicy(HeatmapRespondPolicy):
+    """``heatmap_respond`` that keeps several anomalies in view when it can.
+
+    The drone sticks to one anomaly, its focus, and also aims to keep in view
+    every other anomaly it answers for, has in view and that fits in the
+    camera together with the focus: it flies over the middle of the group. An
+    anomaly that walks off so the group no longer fits is let go and the drone
+    stays with its focus, so one escaping never costs it the others. Not in the Elixir
+    simulator: the hand-written reference for several intruders at once.
+
+    Args:
+        fit: share of the camera radius the group must fit in around its
+            middle, leaving a margin for the anomalies to keep walking.
+        refocus: farthest the focus can be from where it was last tick and
+            still count as the same one (anomalies walk 1.5 per tick).
+    """
+
+    name = "heatmap_group"
+
+    def __init__(self, seed: int | None = None, fit: float = 0.8, refocus: float = 20.0) -> None:
+        super().__init__(seed)
+        self.fit = float(fit)
+        self.refocus = float(refocus)
+        self.focus: dict[int, np.ndarray] = {}
+
+    def reset(self, world: SwarmWorld, seed: int | None = None) -> None:
+        super().reset(world, seed)
+        self.focus = {}
+
+    def _anomaly_target(
+        self, world: SwarmWorld, drone_index: int, position: np.ndarray
+    ) -> np.ndarray | None:
+        positions, ages, responsible = world.known_anomalies(drone_index)
+        if ages.size == 0:
+            self.focus.pop(drone_index, None)
+            return None
+
+        distances = np.linalg.norm(positions - position[:2], axis=1)
+        camera = world.config.sensor.radius(float(position[2]))
+        lost = (distances <= 0.5 * camera) & (ages >= self.lost_after)
+        candidates = np.nonzero(responsible & ~lost)[0]
+        if candidates.size == 0:
+            self.focus.pop(drone_index, None)
+            return None
+
+        # Keep the same focus while it is still there; otherwise the nearest.
+        focus = candidates[np.argmin(distances[candidates])]
+        previous = self.focus.get(drone_index)
+        if previous is not None:
+            moved = np.linalg.norm(positions[candidates] - previous, axis=1)
+            if moved.min() <= self.refocus:
+                focus = candidates[np.argmin(moved)]
+        self.focus[drone_index] = positions[focus].copy()
+
+        # Grow the group from the focus, nearest first, while it still fits.
+        # Only anomalies seen just now join: one that already left the camera
+        # is somewhere past its last known spot, and holding that spot in view
+        # would only drag the drone away from the focus.
+        reach = self.fit * world.config.sensor.radius(world.config.sensor.best_altitude)
+        group = [focus]
+        others = candidates[(candidates != focus) & (ages[candidates] < self.lost_after)]
+        for k in others[np.argsort(np.linalg.norm(positions[others] - positions[focus], axis=1))]:
+            trial = positions[group + [k]]
+            middle = trial.mean(axis=0)
+            if np.linalg.norm(trial - middle, axis=1).max() <= reach:
+                group.append(k)
+
+        middle = positions[group].mean(axis=0)
+        return np.array([middle[0], middle[1], world.config.sensor.best_altitude], dtype=np.float64)
+
+
 BASELINE_POLICIES: dict[str, type[BaselinePolicy]] = {
     "static": StaticPolicy,
     "hover": HoverPolicy,
     "random_walk": RandomWalkPolicy,
     "aim_random_walk": AimRandomWalkPolicy,
     "heatmap_walk": HeatmapWalkPolicy,
+    "heatmap_respond": HeatmapRespondPolicy,
+    "heatmap_group": HeatmapGroupPolicy,
 }
 
 

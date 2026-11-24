@@ -530,9 +530,15 @@ class TestReward:
         assert world.reward_terms["territory"][0] == pytest.approx(0.0)
 
     def test_hovering_together_from_the_start_is_punished(self):
-        """No shortcut in doing nothing: the drones watch each other's ground."""
+        """No shortcut in doing nothing: the drones watch each other's ground.
+
+        Anomalies are off: intruders walking under the hovering swarm would pay
+        it, and this is about the patrol terms.
+        """
         def total_reward(policy_name: str) -> float:
-            world = SwarmWorld(SwarmConfig(map="city", n_drones=4, max_ticks=300))
+            world = SwarmWorld(
+                SwarmConfig(map="city", n_drones=4, max_ticks=300, anomalies=None)
+            )
             world.reset(seed=0)
             policy = get_baseline(policy_name)
             policy.reset(world, seed=0)

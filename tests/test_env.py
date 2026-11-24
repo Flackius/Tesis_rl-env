@@ -9,7 +9,12 @@ from gymnasium.utils.env_checker import check_env
 
 import swarm_env  # noqa: F401  (registers the env id)
 from swarm_env.env import SwarmPatrolEnv
-from swarm_env.observations import NEIGHBOR_FEATURES, ObservationSpec
+from swarm_env.observations import (
+    ANOMALY_FEATURES,
+    BASE_FEATURES,
+    NEIGHBOR_FEATURES,
+    ObservationSpec,
+)
 from swarm_env.world import SwarmConfig
 
 
@@ -73,13 +78,24 @@ class TestObservationLayout:
         assert observation.shape == (expected,)
 
     def test_custom_spec_changes_the_size(self):
-        spec = ObservationSpec(patch_size=5, patch_stride=3, n_neighbor_slots=2)
+        spec = ObservationSpec(
+            patch_size=5, patch_stride=3, n_neighbor_slots=2, n_anomaly_slots=1
+        )
         custom = SwarmPatrolEnv(
             config=SwarmConfig(map="clean", n_drones=2), observation_spec=spec
         )
-        # 11 own-state values, five 5x5 patches, two neighbour slots.
-        expected = 11 + 5 * 25 + 2 * len(NEIGHBOR_FEATURES)
+        # 11 own-state values, five 5x5 patches, two neighbour slots, one
+        # anomaly slot and the base station.
+        expected = (
+            11 + 5 * 25 + 2 * len(NEIGHBOR_FEATURES)
+            + len(ANOMALY_FEATURES) + len(BASE_FEATURES)
+        )
         assert custom.observations.size == expected
+
+    def test_without_anomalies_the_observation_keeps_its_old_size(self):
+        plain = SwarmPatrolEnv(config=SwarmConfig(map="city", anomalies=None))
+        assert plain.observations.size == 288
+        assert "anomalies" not in plain.observations.layout
 
     def test_position_block_maps_the_flyable_box_to_minus_one_one(self, env):
         env.reset(seed=0)

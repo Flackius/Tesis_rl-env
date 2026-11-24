@@ -31,5 +31,7 @@ tensorboard/
 Thumbs.db
 .vscode/
 .idea/
-CLAUDE.md
+
+# Small exported policy the Elixir parity test needs
+!elixir/swarm_policy/priv/p4/policy.onnx
 claude.md

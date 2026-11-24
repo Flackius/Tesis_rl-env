@@ -7,7 +7,9 @@ works with its own state and what the environment tells it:
 * 7x7 windows around the drone of what it *believes* about the ground: cells
   not explored yet, its own cells, other drones' cells, idleness, and building
   heights. Beliefs come from its own camera plus what it heard over the radio;
-* the nearest drones in its radio table, with how old that news is.
+* the nearest drones in its radio table, with how old that news is;
+* with anomalies on: the nearest anomalies it knows about, and where the base
+  station is and whether it has news the base has not acknowledged yet.
 
 Everything goes into one flat float32 vector, so the policy is a plain MLP and
 exports to ONNX as a single graph.
@@ -33,6 +35,26 @@ NEIGHBOR_FEATURES = (
     "present",
 )
 
+#: Values per entry of the ``anomalies`` block, in order.
+ANOMALY_FEATURES = (
+    "direction_x",  # horizontal, toward the last known position
+    "direction_y",
+    "distance",  # horizontal, over the map diagonal
+    "in_view",  # that position is inside the drone's camera disc
+    "responsible",  # following it is this drone's job (see SwarmWorld.known_anomalies)
+    "staleness",  # age of the news over the anomaly memory
+    "present",
+)
+
+#: Values of the ``base`` block, in order.
+BASE_FEATURES = (
+    "direction_x",
+    "direction_y",
+    "distance",  # 3D, over the map diagonal
+    "in_range",  # close enough to talk to the base
+    "pending",  # holds anomaly news the base has not acknowledged
+)
+
 
 @dataclass(frozen=True)
 class ObservationSpec:
@@ -44,19 +66,22 @@ class ObservationSpec:
             ``patch_size * patch_stride`` cells, giving a wide field of view at
             a coarse resolution without inflating the vector.
         n_neighbor_slots: how many other drones are reported, nearest first.
+        n_anomaly_slots: how many known anomalies are reported, nearest first.
+            Only used when the world has anomalies.
     """
 
     patch_size: int = 7
     patch_stride: int = 2
     n_neighbor_slots: int = 4
+    n_anomaly_slots: int = 2
 
     def __post_init__(self) -> None:
         if self.patch_size < 1 or self.patch_size % 2 == 0:
             raise ValueError("patch_size must be a positive odd number")
         if self.patch_stride < 1:
             raise ValueError("patch_stride must be >= 1")
-        if self.n_neighbor_slots < 0:
-            raise ValueError("n_neighbor_slots must be >= 0")
+        if self.n_neighbor_slots < 0 or self.n_anomaly_slots < 0:
+            raise ValueError("n_neighbor_slots and n_anomaly_slots must be >= 0")
 
     @property
     def patch_cells(self) -> int:
@@ -96,6 +121,9 @@ class ObservationBuilder:
         blocks = [("position", 3), ("velocity", 3), ("contact", 2), ("camera", 3)]
         blocks += [(name, self.spec.patch_len) for name in self.PATCHES]
         blocks.append(("neighbors", len(NEIGHBOR_FEATURES) * self.spec.n_neighbor_slots))
+        if self.world.anomalies is not None:
+            blocks.append(("anomalies", len(ANOMALY_FEATURES) * self.spec.n_anomaly_slots))
+            blocks.append(("base", len(BASE_FEATURES)))
 
         layout: dict[str, tuple[int, int]] = {}
         offset = 0
@@ -128,6 +156,9 @@ class ObservationBuilder:
             self._skyline_patch(position),
             self._neighbor_block(drone_index, position),
         ]
+        if world.anomalies is not None:
+            parts.append(self._anomaly_block(drone_index, position))
+            parts.append(self._base_block(drone_index, position))
         return np.concatenate(parts).astype(np.float32, copy=False)
 
     def build_all(self) -> np.ndarray:
@@ -226,6 +257,52 @@ class ObservationBuilder:
                 1.0,
             ]
         return block
+
+    def _anomaly_block(self, drone_index: int, position: np.ndarray) -> np.ndarray:
+        """Known anomalies, nearest first. Unused slots are all zeros."""
+        width = len(ANOMALY_FEATURES)
+        slots = self.spec.n_anomaly_slots
+        block = np.zeros(width * slots, dtype=np.float64)
+
+        positions, ages, responsible = self.world.known_anomalies(drone_index)
+        if slots == 0 or ages.size == 0:
+            return block
+
+        offsets = positions - position[:2]
+        distances = np.linalg.norm(offsets, axis=1)
+        order = np.argsort(distances, kind="stable")[:slots]
+        camera = self.world.config.sensor.radius(float(position[2]))
+        memory = self.world.anomalies.config.memory
+
+        for slot, k in enumerate(order):
+            distance = float(distances[k])
+            direction = offsets[k] / distance if distance > 1e-9 else np.zeros(2)
+            block[width * slot : width * (slot + 1)] = [
+                *direction,
+                min(distance / self._diagonal, 1.0),
+                1.0 if camera > 0.0 and distance <= camera else 0.0,
+                1.0 if responsible[k] else 0.0,
+                min(float(ages[k]) / memory, 1.0),
+                1.0,
+            ]
+        return block
+
+    def _base_block(self, drone_index: int, position: np.ndarray) -> np.ndarray:
+        """Where the base station is, and whether there is news to bring it."""
+        tracker = self.world.anomalies
+        offset = tracker.base_position - position
+        planar = float(np.linalg.norm(offset[:2]))
+        direction = offset[:2] / planar if planar > 1e-9 else np.zeros(2)
+        distance = float(np.linalg.norm(offset))
+        return np.array(
+            [
+                *direction,
+                min(distance / self._diagonal, 1.0),
+                1.0 if distance <= tracker.base_range else 0.0,
+                1.0 if self.world.pending_report(drone_index) else 0.0,
+            ],
+            dtype=np.float64,
+        )
 
     # --- Window helpers ---------------------------------------------------
 

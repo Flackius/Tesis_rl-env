@@ -88,6 +88,9 @@ class SwarmPatrolVecEnv(VecEnv):
         observations = self.observations.build_all()
         truncated = self.world.truncated
         dones = np.full(self.num_envs, truncated, dtype=bool)
+        anomaly_summary = (
+            self.world.anomalies.summary() if truncated and self.world.anomalies is not None else {}
+        )
 
         infos: list[dict[str, Any]] = []
         for i in range(self.num_envs):
@@ -105,6 +108,7 @@ class SwarmPatrolVecEnv(VecEnv):
                     "mean_idleness": metrics["mean_idleness"],
                     "coverage_fraction": metrics["coverage_fraction"],
                     "claimed_fraction": metrics["claimed_fraction"],
+                    **anomaly_summary,
                 }
             infos.append(info)
 

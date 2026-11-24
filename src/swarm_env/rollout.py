@@ -21,12 +21,38 @@ from typing import Any
 
 import numpy as np
 
+from swarm_env.anomalies import AnomalyConfig
 from swarm_env.baselines import get_baseline
 from swarm_env.coverage import SensorSpec
 from swarm_env.observations import ObservationBuilder
 from swarm_env.world import RewardWeights, SwarmConfig, SwarmWorld
 
 MODEL_POLICY = "ppo"
+
+
+def _numpy1_load_overrides(observation_size: int) -> dict[str, Any]:
+    """What to rebuild instead of unpickling when NumPy 1 loads a NumPy 2 model.
+
+    SB3 pickles the spaces (with their random generator) and the last rollout
+    into the model file, and NumPy 2 pickles cannot be read by NumPy 1. None of
+    that is needed to act, so it is rebuilt here; the network weights are plain
+    tensors and load either way. Under NumPy 2 this returns nothing.
+    """
+    import importlib.util
+
+    if importlib.util.find_spec("numpy._core") is not None:
+        return {}
+    from swarm_env.env import make_action_space, make_observation_space
+
+    return {
+        "observation_space": make_observation_space(observation_size),
+        "action_space": make_action_space(),
+        "_last_obs": None,
+        "_last_episode_starts": None,
+        "_last_original_obs": None,
+        "ep_info_buffer": None,
+        "ep_success_buffer": None,
+    }
 
 
 class BaselineActor:
@@ -64,8 +90,12 @@ class ModelActor:
         self.world = world
         self.model_path = Path(model_path)
         self.deterministic = deterministic
-        self.model = PPO.load(self.model_path, device="cpu")
         self.observations = ObservationBuilder(world)
+        self.model = PPO.load(
+            self.model_path,
+            device="cpu",
+            custom_objects=_numpy1_load_overrides(self.observations.size),
+        )
 
         expected = int(np.prod(self.model.observation_space.shape))
         if expected != self.observations.size:
@@ -110,11 +140,27 @@ def config_to_dict(config: SwarmConfig) -> dict[str, Any]:
 
 
 def config_from_dict(data: dict[str, Any]) -> SwarmConfig:
-    """Inverse of :func:`config_to_dict`; unknown keys are ignored."""
+    """Inverse of :func:`config_to_dict`; unknown keys are ignored.
+
+    Runs saved before anomalies existed have no ``anomalies`` key and load with
+    them off, which keeps their observation size. Runs saved before handoffs
+    existed load with ``handoff`` off, the rule they were trained with. Runs
+    saved before the handoff confirmation and the keep / release reward terms
+    load without them, so old models are replayed under their own rules.
+    """
     known = {f.name for f in fields(SwarmConfig)}
     values = {key: value for key, value in data.items() if key in known}
+    values.setdefault("anomalies", None)
+    if isinstance(values["anomalies"], dict):
+        values["anomalies"] = {"handoff": False, "handoff_confirm": 0, **values["anomalies"]}
+    if isinstance(values.get("rewards"), dict):
+        values["rewards"] = {"anomaly_keep": 0.0, "anomaly_release": 0.0, **values["rewards"]}
 
-    for key, cls in (("sensor", SensorSpec), ("rewards", RewardWeights)):
+    for key, cls in (
+        ("sensor", SensorSpec),
+        ("rewards", RewardWeights),
+        ("anomalies", AnomalyConfig),
+    ):
         if isinstance(values.get(key), dict):
             accepted = {f.name for f in fields(cls)}
             values[key] = cls(**{k: v for k, v in values[key].items() if k in accepted})

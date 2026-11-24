@@ -1,0 +1,9 @@
+{
+  "model": "runs/anomalies_keep/checkpoints/ppo_1400000_steps.zip",
+  "episodes": 3,
+  "first_seed": 1000,
+  "samples": 9600,
+  "observation_size": 307,
+  "action_size": 3,
+  "onnxruntime_python_max_abs_error": 1.0132789611816406e-06
+}

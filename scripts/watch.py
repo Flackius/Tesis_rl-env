@@ -6,6 +6,7 @@ after another until you close the window, and each one prints a summary line.
 
     python scripts/watch.py                                   # heatmap_walk on city
     python scripts/watch.py --policy aim_random_walk --map scattered_islands --n-drones 6
+    python scripts/watch.py --policy heatmap_respond              # scripted intruder response
     python scripts/watch.py --model runs/<run>/model.zip      # a trained policy
     python scripts/watch.py --model runs/<run>/model.zip --save out.gif
 
@@ -13,7 +14,7 @@ Keys: space pauses, up/down change the speed, n skips to the next episode.
 
 With --model, the scenario saved next to the model (config.json) is reused;
 --map, --n-drones and --ticks override it, e.g. to try the policy on a map it
-was not trained on.
+was not trained on. Models trained before anomalies existed run without them.
 """
 
 from __future__ import annotations
@@ -50,6 +51,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--n-drones", type=int, default=None)
     parser.add_argument("--ticks", type=int, default=None, help="episode length")
     parser.add_argument("--spawn-jitter", type=float, default=None)
+    parser.add_argument("--no-anomalies", action="store_true",
+                        help="no ground traffic and no intruders")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--view", default="territory", choices=["territory", "idleness"],
                         help="what the top-down panel paints (default: territory owners)")
@@ -93,6 +96,8 @@ def build_config(args: argparse.Namespace) -> SwarmConfig:
         "spawn_jitter": args.spawn_jitter,
     }
     overrides = {key: value for key, value in overrides.items() if value is not None}
+    if args.no_anomalies:
+        overrides["anomalies"] = None
     return config.with_(**overrides) if overrides else config
 
 
@@ -151,6 +156,13 @@ class Playback:
             f"({ticks} ticks)",
             flush=True,
         )
+        if world.anomalies is not None:
+            print(
+                f"  intruders: {m['anomalies_arrived']} arrived, "
+                f"{m['anomalies_detected']} detected, {m['anomalies_reported']} reported, "
+                f"in view {world.anomalies.summary()['tracking_share']:.0%} of their time",
+                flush=True,
+            )
 
 
 def run_live(renderer, playback: Playback, interval: int) -> None:
